@@ -1,24 +1,30 @@
 #!/usr/bin/env bash
-# Add a reviewer runner modelled on one that already runs on this machine: its own Unix user and record key, the
-# same harness, login, git routes and settings, another model. Run as root, in two steps:
+# Add a reviewer runner modelled on one that already runs on this machine: its own Unix user, record key and
+# harness login, the same harness, git routes and settings, another model. Run as root, in three steps:
 #
 #   add-reviewer.sh setup <from-user> <new-user> <actor> <model>
 #       e.g. add-reviewer.sh setup astra sol reviewer.sol gpt-5.6-sol
 #       Makes user <new-user> (home /var/lib/<new-user>), an SSH key and a record key; copies <from-user>'s git URL
-#       rules and harness login (~/.codex, ~/.claude, ~/.config/openclaw, whichever exist); writes reviewer.json from
-#       <from-user>'s, with this actor, home and the model after --model in review_cmd; writes the unit
-#       hive-reviewer-<new-user> from hive-reviewer-<from-user>'s. Prints both public keys for the operators.
-#
+#       rules and harness settings (~/.codex, ~/.claude, ~/.config/openclaw, whichever exist; a folder the new user
+#       already has is kept) WITHOUT their login files; writes reviewer.json from <from-user>'s, with this actor,
+#       home and the model after --model in review_cmd; writes the unit hive-reviewer-<new-user> from
+#       hive-reviewer-<from-user>'s. Prints both public keys for the operators.
+#   Then log <new-user> in to its harness, as <new-user> (e.g. sudo -u <new-user> -H codex login). The same account
+#       as <from-user> is fine (both then spend its credits), but it must be a login of its own.
 #   add-reviewer.sh start <from-user> <new-user>
-#       After the operators registered the actor and its SSH key: clones the workspace from where <from-user>'s
-#       clone fetches, then enables and starts the unit.
+#       After the operators registered the actor and its SSH key, and the login: clones the workspace from where
+#       <from-user>'s clone fetches, then enables and starts the unit. Refuses while the new user has no login.
 #
-# The login is a copy: both reviewers then spend the same account. Log the new user in separately to split them.
+# Why the login isn't copied: an OAuth login (Codex's auth.json, Claude Code's .credentials.json) holds one refresh
+# token. Two copies of it die together: the first `codex logout` revokes it at the provider, and a refresh by one copy
+# can invalidate the other's. On 2026-11-19 a re-login of Astra on pop-os so revoked Sol's copied login, and both
+# reviewers were down from 2026-11-23 to 2026-12-01.
 set -euo pipefail
 STEP=${1:-} FROM=${2:-} NEW=${3:-}
-[ -n "$STEP" ] && [ -n "$FROM" ] && [ -n "$NEW" ] || { sed -n 2,16p "$0" >&2; exit 2; }
+[ -n "$STEP" ] && [ -n "$FROM" ] && [ -n "$NEW" ] || { sed -n 2,17p "$0" >&2; exit 2; }
 FH=$(getent passwd "$FROM" | cut -d: -f6); [ -n "$FH" ] || { echo "no user $FROM" >&2; exit 2; }
 NH=/var/lib/$NEW
+LOGINS=(.codex/auth.json .claude/.credentials.json)   # a harness login: never copied (see above)
 as_new() { sudo -u "$NEW" -H "$@"; }
 
 case $STEP in
@@ -34,7 +40,10 @@ setup)
     as_new git config --global "$k" "$v"
   done
   for d in .codex .claude .config/openclaw; do
-    if [ -e "$FH/$d" ]; then mkdir -p "$(dirname "$NH/$d")"; rm -rf "${NH:?}/$d"; cp -a "$FH/$d" "$NH/$d"; fi
+    [ -e "$FH/$d" ] || continue
+    if [ -e "$NH/$d" ]; then echo "kept $NH/$d (already there, with its own login if it has one)"; continue; fi
+    mkdir -p "$(dirname "$NH/$d")"; cp -a "$FH/$d" "$NH/$d"
+    find "$NH/$d" \( -name 'auth.json*' -o -name '.credentials.json*' -o -name 'auth-profiles.json*' \) -delete
   done
   chown -R "$NEW:$NEW" "$NH"
   /opt/hive/venv/bin/python - "$FH" "$NH" "$ACTOR" "$MODEL" <<'PY'
@@ -62,8 +71,22 @@ PY
   echo "== send these two lines to the operators (public keys only)"
   echo "record key for $ACTOR: $(/opt/hive/venv/bin/python -c 'import sys; from hiverecord.keys import SigningKey; print(SigningKey.from_file(sys.argv[1]).public)' "$NH/record.key")"
   echo "git-keys line: $ACTOR $(cat "$NH/.ssh/id_ed25519.pub")"
+  echo "== then log $NEW in with a login of its own (not copied), before start:"
+  for f in "${LOGINS[@]}"; do
+    if [ -e "$FH/$f" ] && [ ! -e "$NH/$f" ]; then
+      case $f in
+        .codex/*)  echo "   sudo -u $NEW -H $(command -v codex || echo /opt/hive/codex/node_modules/.bin/codex) login" ;;
+        .claude/*) echo "   sudo -u $NEW -H claude   (then /login)" ;;
+      esac
+    fi
+  done
   ;;
 start)
+  for f in "${LOGINS[@]}"; do
+    if [ -e "$FH/$f" ] && [ ! -e "$NH/$f" ]; then
+      echo "$NEW has no $NH/$f: log it in first, with a login of its own (see setup's last lines)" >&2; exit 2
+    fi
+  done
   URL=$(sudo -u "$FROM" -H git -C "$FH/workspace" remote get-url origin)
   WS=$(/opt/hive/venv/bin/python -c 'import json,sys; c=json.load(open(sys.argv[1])); w=c.get("workspace"); print(w.get("clone") if isinstance(w, dict) else w or "")' "$NH/reviewer.json")
   WS=${WS:-$NH/workspace}
@@ -71,5 +94,5 @@ start)
   systemctl enable --now "hive-reviewer-$NEW"
   sleep 5; systemctl status --no-pager "hive-reviewer-$NEW" | head -6
   ;;
-*) sed -n 2,16p "$0" >&2; exit 2;;
+*) sed -n 2,17p "$0" >&2; exit 2;;
 esac
