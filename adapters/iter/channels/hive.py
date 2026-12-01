@@ -1093,6 +1093,75 @@ def _openclaw(d, now=None):
     return out
 
 
+# An OpenClaw agent whose main model's every login is refused (a revoked or expired token): OpenClaw falls back to the
+# next model in its list on every turn, so the agent looks busy while a weak fallback model can't finish the work
+# (protocosmo, 2026-11-24 to 12-01: every run on qwen ran out its 60-minute turn limit without reporting).
+ACCOUNT_REFUSED_PROBLEM = "its model account was refused"
+REFUSED_REASONS = ("auth", "auth_permanent")
+
+
+def _openclaw_auth(spec, now):
+    """For an OpenClaw agent kept in SQLite (OpenClaw 2026.9+: no .jsonl transcripts), the problem when every auth
+    profile in the agent's order for its main model's provider failed on auth (refused) or billing (out of money)
+    after its last success, else None. spec: {"config": openclaw.json, "state_db": state/state/openclaw.sqlite,
+    "agent_db": the agent's openclaw-agent.sqlite}. Reads the main model from the config and only the auth
+    profiles' order and usage stats (when each last failed or worked, and why), never a token or a transcript."""
+    import sqlite3
+
+    def rows(db, sql):
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+            try:
+                return con.execute(sql).fetchall()
+            finally:
+                con.close()
+        except Exception:
+            return []
+    try:
+        model = (json.loads(Path(spec["config"]).read_text()).get("agents") or {}).get("defaults", {}).get("model")
+        primary = model if isinstance(model, str) else (model or {}).get("primary")
+        fallbacks = [] if isinstance(model, str) else list((model or {}).get("fallbacks") or [])
+        provider = str(primary).split("/", 1)[0]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if not primary:
+        return None
+    states = []   # auth profile state: the shared store's (auth.sharedStore state-db), then the agent's own
+    if spec.get("state_db"):
+        states += [r[0] for r in rows(spec["state_db"], "select value_json from config_machine_state "
+                                                        "where state_key = 'authProfiles.state'")]
+    if spec.get("agent_db"):
+        states += [r[0] for r in rows(spec["agent_db"], "select state_json from auth_profile_state")]
+    usage, order = {}, None
+    for raw in states:
+        try:
+            s = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        usage.update(s.get("usageStats") or {})
+        order = ((s.get("order") or {}).get(provider)) or order   # the agent's own order wins (read last)
+    profiles = list(order or [p for p in usage if p.startswith(provider + ":")])
+    failed = []
+    for p in profiles:
+        st = usage.get(p) or {}
+        reason = st.get("disabledReason") or st.get("cooldownReason")
+        at = st.get("lastFailureAt") or 0
+        good = max(st.get("lastUsed") or 0, st.get("lastProbeAt") or 0)   # a success stamps lastProbeAt
+        if reason not in REFUSED_REASONS + ("billing",) or at <= good:
+            return None   # this login works, or is only cooling down from a passing error
+        if reason == "billing" and now - at / 1000 > ACCOUNT_LIMIT_FRESH and (st.get("disabledUntil") or 0) / 1000 < now:
+            return None   # an old billing stop may have been lifted; a refused token stays refused
+        failed.append((p, reason, at / 1000))
+    if not failed:
+        return None
+    last = time.strftime("%m-%d %H:%M UTC", time.gmtime(max(a for _, _, a in failed)))
+    names = ", ".join(p for p, _, _ in failed)
+    falls = f"; its turns fall back to {fallbacks[0]}" if fallbacks else ""
+    if any(r in REFUSED_REASONS for _, r, _ in failed):
+        return f"{ACCOUNT_REFUSED_PROBLEM}: {primary} login {names} refused (revoked or expired), last {last}{falls}"
+    return f"{ACCOUNT_LIMIT_PROBLEM}: {primary} login {names} stopped on billing, last {last}{falls}"
+
+
 def beacon_body(conf, root, started, kind=None, extra=None):
     """The beacon (v 1) for the agent whose folder is `root`, from its files alone (no record needed)."""
     b, root, now = conf.get("beacon") or {}, Path(root), time.time()
@@ -1120,6 +1189,8 @@ def beacon_body(conf, root, started, kind=None, extra=None):
             problems.append(got.pop("problem", None))
             steps.append(got.pop("last_step", None))
             body.update(got)
+    if b.get("openclaw_auth"):
+        problems.append(_openclaw_auth(b["openclaw_auth"], now))
     steps = [t for t in steps if t]
     if watch or b.get("openclaw_sessions"):
         body["last_step"] = max(steps) if steps else None

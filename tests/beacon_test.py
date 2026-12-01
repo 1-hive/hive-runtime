@@ -215,6 +215,66 @@ def main():
     finally:
         mod.time.time = real_time
 
+    # an OpenClaw agent kept in SQLite (protocosmo, 2026-12-01): its only Anthropic login revoked, every turn on qwen
+    import sqlite3
+    sq = tmp / "oc-sqlite"
+    sq.mkdir()
+    cfg, state_db, agent_db = sq / "openclaw.json", sq / "openclaw.sqlite", sq / "openclaw-agent.sqlite"
+    cfg.write_text(json.dumps({"agents": {"defaults": {"model": {
+        "primary": "anthropic/claude-opus-5-5", "fallbacks": ["singularitycompute/qwen/qwen3.8-27b"]}}}}))
+    ms = lambda t: int(t * 1000)
+
+    def auth(usage, order=None, shared_order=None):
+        for db, table, cols in ((state_db, "config_machine_state", "state_key, value_json, updated_at_ms"),
+                                (agent_db, "auth_profile_state", "state_key, state_json, updated_at")):
+            con = sqlite3.connect(db)
+            con.execute(f"create table if not exists {table} ({cols})")
+            con.execute(f"delete from {table}")
+            if table == "config_machine_state":
+                con.execute(f"insert into {table} values ('authProfiles.store', ?, 0)",
+                            (json.dumps({"profiles": {"anthropic:x": {"token": SECRET}}}),))
+                body = {"version": 1, "usageStats": usage, **({"order": {"anthropic": shared_order}} if shared_order else {})}
+                con.execute(f"insert into {table} values ('authProfiles.state', ?, 0)", (json.dumps(body),))
+            elif order is not None:
+                con.execute(f"insert into {table} values ('primary', ?, 0)",
+                            (json.dumps({"version": 1, "order": {"anthropic": order}}),))
+            con.commit()
+            con.close()
+        return mod.beacon_body(aconf, queue, now)["problem"]
+    aconf = {"actor": "worker.protocosmo", "hive_id": "test-hive", "key_file": str(key_file), "beacon": {
+        "url": url, "watch": [str(agent_db)],
+        "openclaw_auth": {"config": str(cfg), "state_db": str(state_db), "agent_db": str(agent_db)}}}
+    revoked = {"cooldownUntil": ms(now - 570), "cooldownReason": "auth", "errorCount": 1, "failureCounts": {"auth": 1},
+               "lastFailureAt": ms(now - 600), "lastProbeAt": ms(now - 12 * 86400)}
+    p = auth({"anthropic:protocosmo": revoked}, ["anthropic:protocosmo"])
+    print("refused login:", p)
+    assert p.startswith("its model account was refused: anthropic/claude-opus-5-5 login anthropic:protocosmo refused")
+    assert p.endswith("its turns fall back to singularitycompute/qwen/qwen3.8-27b") and len(p) <= 200 and SECRET not in p
+    assert auth({"anthropic:protocosmo": revoked}) == p, "no order: the provider's profiles in the usage stats"
+    assert auth({"anthropic:protocosmo": revoked}, shared_order=["anthropic:protocosmo"]) == p, "the shared order"
+    fresh = {"errorCount": 0, "lastProbeAt": ms(now - 60)}
+    assert auth({"anthropic:protocosmo": revoked, "anthropic:hive": fresh}, ["anthropic:hive"]) is None, "new login works"
+    assert auth({"anthropic:protocosmo": revoked, "anthropic:hive": {}}, ["anthropic:hive"]) is None, "not tried yet"
+    assert auth({"anthropic:protocosmo": revoked, "anthropic:hive": fresh},
+                ["anthropic:protocosmo", "anthropic:hive"]) is None, "one login of two works"
+    assert auth({"anthropic:protocosmo": {**revoked, "lastProbeAt": ms(now - 5)}}, ["anthropic:protocosmo"]) is None, \
+        "it worked after the failure"
+    busy = {**revoked, "cooldownReason": "rate_limit", "failureCounts": {"rate_limit": 1}}
+    assert auth({"anthropic:protocosmo": busy}, ["anthropic:protocosmo"]) is None, "a rate limit passes by itself"
+    broke = {"disabledUntil": ms(now + 3600), "disabledReason": "billing", "errorCount": 1, "lastFailureAt": ms(now - 600)}
+    p = auth({"anthropic:k": broke}, ["anthropic:k"])
+    assert p.startswith("its model account hit a usage limit: anthropic/claude-opus-5-5 login anthropic:k stopped on billing"), p
+    old = {**broke, "disabledUntil": ms(now - 60), "lastFailureAt": ms(now - 13 * 3600)}
+    assert auth({"anthropic:k": old}, ["anthropic:k"]) is None, "an old billing stop since lifted"
+    p = auth({"anthropic:protocosmo": {**revoked, "lastFailureAt": ms(now - 20 * 86400),
+                                       "lastProbeAt": ms(now - 30 * 86400)}}, ["anthropic:protocosmo"])
+    assert p and p.startswith("its model account was refused"), "a refused login stays refused, however old"
+    cfg.write_text("{not json")
+    assert auth({"anthropic:protocosmo": revoked}, ["anthropic:protocosmo"]) is None, "no config: no claim"
+    aconf["beacon"]["openclaw_auth"]["state_db"] = str(sq / "missing.sqlite")
+    cfg.write_text(json.dumps({"agents": {"defaults": {"model": "anthropic/claude-opus-5-5"}}}))
+    assert mod.beacon_body(aconf, queue, now)["problem"] is None, "no shared state, agent order only: no stats, no claim"
+
     # the reviewer runner's form: kind reviewer, reviewing and problem from the runner
     rconf = {"actor": "reviewer.astra", "hive_id": "test-hive", "key_file": str(key_file), "beacon": {"url": url}}
     rb = mod.beacon_body(rconf, tmp / "rv", now, "reviewer",
