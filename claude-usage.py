@@ -4,7 +4,20 @@
     claude-usage.py --config accounts.json --out /var/lib/hive/work/.usage/claude-accounts.json [--claude BIN]
 
 accounts.json: {"accounts": [{"id": "hive", "name": "Hive's Claude", "token_file": "/…/claude-oauth-token",
-                              "used_by": ["chief of staff", "reviewer.claude", …]}, …]}
+                              "used_by": ["chief of staff", "reviewer.claude", …]}, …],
+                "switch": {"primary": "hive", "fallback": "andy", "at": 95, "back_under": 90,
+                           "apply": ["/path/to/apply-command"]}}
+
+With "switch", the hive moves off the primary account before it runs into extra usage: when one of the primary's
+windows reaches `at` percent (or it is past a limit, on extra usage, or its login is refused) and the fallback is
+below `at`, the hive runs on the fallback; when every window of the primary is under `back_under` percent again
+(after its reset), it returns. When the fallback reaches `at` too, the hive returns to the primary (there is no
+account left to move to; the Floor shows both). The apply command runs after every probe with the account to run
+on (its id) as its last argument, and CLAUDE_SWITCH_FROM (the account before), CLAUDE_SWITCH_PRIMARY,
+CLAUDE_SWITCH_FALLBACK and CLAUDE_SWITCH_UNTIL (the primary's latest reset among its full windows, Unix seconds;
+empty when on the primary) in its environment: it must be idempotent (e.g. refresh short-lived marks, change a
+gateway's login order only when it differs). The decision, and whether the apply command succeeded, go into the
+output's "switch".
 
 A login made with `claude setup-token` can't read Anthropic's usage endpoint (/api/oauth/usage wants the
 user:profile scope, which those tokens lack). So each account is probed with one tiny call through Claude Code
@@ -21,6 +34,7 @@ import argparse
 import json
 import os
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -28,6 +42,10 @@ import tempfile
 import time
 from pathlib import Path
 
+REFUSED = re.compile(r"\b401\b|revoked|expired|not logged in|authenticat|invalid (api key|token|bearer)|oauth token",
+                     re.I)
+WINDOW_NAMES = {"five_hour": "5-hour", "seven_day": "weekly", "seven_day_opus": "weekly Opus",
+                "seven_day_sonnet": "weekly Sonnet"}
 PROBE = ["-p", "--model", "claude-haiku-4-5", "--system-prompt", "Reply OK.", "--tools", "", "--strict-mcp-config",
          "--disable-slash-commands", "--no-session-persistence", "--setting-sources", "", "--max-turns", "1",
          "--output-format", "stream-json", "--verbose", "OK?"]
@@ -91,6 +109,82 @@ def probe(claude: str, token: str) -> dict:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def fresh(rec: dict) -> bool:
+    """This run's probe read the account's windows."""
+    return bool(rec.get("windows")) and rec.get("read_at") == rec.get("checked_at") and not rec.get("error")
+
+
+def refused(rec: dict) -> bool:
+    return bool(rec.get("error")) and bool(REFUSED.search(rec["error"]))
+
+
+def peak(rec: dict) -> tuple[float, str, float | None]:
+    """The account's fullest window: (percent used, its name, its reset)."""
+    best = (0.0, "usage", None)
+    for k, w in (rec.get("windows") or {}).items():
+        pct = 100.0 if w.get("status") == "rejected" else w["utilization"] * 100
+        if pct >= best[0]:
+            best = (pct, WINDOW_NAMES.get(k, k), w.get("resets_at"))
+    return best
+
+
+def hot(rec: dict, at: float) -> bool:
+    return bool(rec.get("using_overage")) or peak(rec)[0] >= at
+
+
+def decide(on: str, recs: dict, sw: dict) -> tuple[str, str | None]:
+    """The account the hive runs on after these readings, and why it moved (None when it stays)."""
+    P, F = sw["primary"], sw["fallback"]
+    at, back = float(sw.get("at", 95)), float(sw.get("back_under", float(sw.get("at", 95)) - 5))
+    p, f = recs.get(P) or {}, recs.get(F) or {}
+    pn, fn = p.get("name") or P, f.get("name") or F
+    room = fresh(f) and not hot(f, at)
+    if on != F:
+        if fresh(p) and hot(p, at) and room:
+            pct, win, _ = peak(p)
+            return F, (f"{pn} is on extra usage" if p.get("using_overage") and pct < at
+                       else f"{pn} at {pct:.0f}% of its {win} limit")
+        if refused(p) and room:
+            return F, f"{pn}'s login is refused"
+        return P, None
+    if fresh(p) and not hot(p, back):
+        return P, f"{pn} is under {back:.0f}% again"
+    if (refused(f) or (fresh(f) and hot(f, at))) and not refused(p):
+        return P, f"{fn} is near its limit too ({peak(f)[0]:.0f}% of its {peak(f)[1]} limit)" if fresh(f) \
+            else f"{fn}'s login is refused"
+    return F, None
+
+
+def switch(conf: dict, recs: dict, before: dict, now: float) -> dict:
+    """Decide where the hive runs and run the apply command; the "switch" record for the output."""
+    sw = conf["switch"]
+    P, F = sw["primary"], sw["fallback"]
+    old = before if isinstance(before, dict) else {}
+    on_before = old.get("on") if old.get("on") in (P, F) else P
+    on, why = decide(on_before, recs, sw)
+    p = recs.get(P) or {}
+    full = [w.get("resets_at") for w in (p.get("windows") or {}).values()
+            if w.get("resets_at") and (w.get("status") == "rejected"
+                                      or w["utilization"] * 100 >= float(sw.get("back_under", float(sw.get("at", 95)) - 5)))]
+    until = max(full) if on == F and full else None
+    rec = {"on": on, "primary": P, "fallback": F, "at": sw.get("at", 95),
+           "since": now if on != on_before else old.get("since", now),
+           "reason": why if on != on_before else old.get("reason"), "until": until}
+    if sw.get("apply"):
+        env = {**os.environ, "CLAUDE_SWITCH_FROM": on_before, "CLAUDE_SWITCH_PRIMARY": P, "CLAUDE_SWITCH_FALLBACK": F,
+               "CLAUDE_SWITCH_UNTIL": str(int(until)) if until else ""}
+        try:
+            r = subprocess.run([*sw["apply"], on], env=env, capture_output=True, text=True, timeout=1500)
+            lines = [x for x in (r.stdout + r.stderr).splitlines() if x.strip()]
+            rec["applied"], rec["detail"] = r.returncode == 0, (lines[-1] if lines else "")[:300]
+        except (OSError, subprocess.SubprocessError) as e:
+            rec["applied"], rec["detail"] = False, f"{type(e).__name__}: {e}"[:300]
+    print(f"switch: on {on}" + (f" (was {on_before}: {why})" if on != on_before else "")
+          + (f"; apply {'ok' if rec.get('applied') else 'FAILED'}: {rec.get('detail')}" if "applied" in rec else ""),
+          flush=True)
+    return rec
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--config", required=True)
@@ -100,9 +194,10 @@ def main() -> None:
     conf = json.loads(Path(a.config).read_text())
     out = Path(a.out)
     try:
-        before = {x["id"]: x for x in json.loads(out.read_text()).get("accounts", [])}
+        prev = json.loads(out.read_text())
+        before = {x["id"]: x for x in prev.get("accounts", [])}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        before = {}
+        prev, before = {}, {}
     accounts = []
     for acc in conf.get("accounts", []):
         rec = {"id": acc["id"], "name": acc.get("name") or acc["id"], "used_by": acc.get("used_by") or [],
@@ -126,10 +221,13 @@ def main() -> None:
         print(f"{rec['id']}: " + (f"error: {rec['error']}" if rec.get("error") else
               ", ".join(f"{k} {w['utilization']:.0%}" for k, w in rec.get("windows", {}).items())
               + (" (extra usage)" if rec.get("using_overage") else "")), flush=True)
+    body = {"v": 1, "at": time.time(), "accounts": accounts}
+    if conf.get("switch"):
+        body["switch"] = switch(conf, {a["id"]: a for a in accounts}, prev.get("switch") or {}, time.time())
     out.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(out.parent, 0o755)
     tmp = out.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"v": 1, "at": time.time(), "accounts": accounts}, indent=1) + "\n")
+    tmp.write_text(json.dumps(body, indent=1) + "\n")
     os.chmod(tmp, 0o644)
     tmp.replace(out)
 
