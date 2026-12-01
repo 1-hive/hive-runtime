@@ -90,9 +90,10 @@ def floor_get(path: str) -> dict:
 def floor(actor: str = "") -> str:
     """What each agent's process is doing now (the Floor, from the agents' beacons; the record can't show it):
     whether it is working, idle, offline or can't run and why (e.g. a reviewer out of credits), and what it
-    owes. Also what the Floor puts before the operators ("needs"). With `actor` (e.g. "reviewer.astra"), that
-    agent only, with its recent events. Not the record: report it as what the agent's runner says, and act
-    through the record as usual."""
+    owes. Also what the Floor puts before the operators ("needs"), and how much of each model account's usage
+    limits is used ("accounts": 5-hour and weekly windows, extra usage, a refused login), where the hive reads
+    it. With `actor` (e.g. "reviewer.astra"), that agent only, with its recent events. Not the record: report
+    it as what the agent's runner says, and act through the record as usual."""
     try:
         if actor:
             b = floor_get("/api/bot/" + actor)
@@ -100,11 +101,14 @@ def floor(actor: str = "") -> str:
             out = {k: b[k] for k in keep if k in b}
             out["events"] = (out.get("events") or [])[-15:]
             return json.dumps(out, ensure_ascii=False, default=str)
-        bots = floor_get("/api/bots")["bots"]
+        d = floor_get("/api/bots")
+        bots = d["bots"]
         needs = floor_get("/api/needs")["needs"]
         keep = ("id", "name", "class", "now", "plate", "beacon_age")
-        return json.dumps({"bots": [{k: b[k] for k in keep if k in b} for b in bots], "needs": needs},
-                          ensure_ascii=False, default=str)
+        out = {"bots": [{k: b[k] for k in keep if k in b} for b in bots], "needs": needs}
+        if d.get("accounts"):
+            out["accounts"] = [{k: a.get(k) for k in ("name", "level", "summary", "used_by")} for a in d["accounts"]]
+        return json.dumps(out, ensure_ascii=False, default=str)
     except Exception as e:
         return f"the Floor at {FLOOR_URL} didn't answer: {type(e).__name__}: {e}"
 
