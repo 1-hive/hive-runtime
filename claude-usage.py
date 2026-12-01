@@ -6,7 +6,7 @@
 accounts.json: {"accounts": [{"id": "hive", "name": "Hive's Claude", "token_file": "/…/claude-oauth-token",
                               "used_by": ["chief of staff", "reviewer.claude", …]}, …],
                 "switch": {"primary": "hive", "fallback": "andy", "at": 95, "back_under": 90,
-                           "apply": ["/path/to/apply-command"]}}
+                           "apply": ["/path/to/apply-command"], "apply_timeout": 1500}}
 
 With "switch", the hive moves off the primary account before it runs into extra usage: when one of the primary's
 windows reaches `at` percent (or it is past a limit, on extra usage, or its login is refused) and the fallback is
@@ -174,7 +174,8 @@ def switch(conf: dict, recs: dict, before: dict, now: float) -> dict:
         env = {**os.environ, "CLAUDE_SWITCH_FROM": on_before, "CLAUDE_SWITCH_PRIMARY": P, "CLAUDE_SWITCH_FALLBACK": F,
                "CLAUDE_SWITCH_UNTIL": str(int(until)) if until else ""}
         try:
-            r = subprocess.run([*sw["apply"], on], env=env, capture_output=True, text=True, timeout=1500)
+            r = subprocess.run([*sw["apply"], on], env=env, capture_output=True, text=True,
+                               timeout=float(sw.get("apply_timeout", 1500)))
             lines = [x for x in (r.stdout + r.stderr).splitlines() if x.strip()]
             rec["applied"], rec["detail"] = r.returncode == 0, (lines[-1] if lines else "")[:300]
         except (OSError, subprocess.SubprocessError) as e:
