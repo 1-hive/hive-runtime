@@ -16,7 +16,16 @@ percent again (after its reset), it returns. When the fallback reaches `at` too,
 `back_under`: a move costs minutes of OpenClaw calls, so it isn't made for the last few percent of an account
 (2026-12-02: the fallback at 93 % took the hive, only to send it back at 95 %). The readings are written before the
 apply command runs (it can take many minutes; the switch carries "applying": true until it ends), and again after
-with its outcome. The apply command runs after every probe with the account to run
+with its outcome.
+
+With "pause" in "switch" (a command, e.g. ["/path/hive-pause", "--auto"]), the hive stops instead of running on
+extra usage (Andy, 2026-12-02): when the account it would run on is at `at` percent, past a limit, on extra usage or
+refused (no account has room), the pause command runs with "stop" and the apply command doesn't (the hive stays
+where it was); it resumes, on the account `decide` picks, once that account is under `back_under` again: the apply
+command runs, then the pause command with "resume". The pause command runs after every probe ("stop" while paused,
+"resume" otherwise), so it must be idempotent; CLAUDE_PAUSE_REASON and CLAUDE_PAUSE_UNTIL (when an account is
+expected to have room, Unix seconds) are in its environment. The "switch" carries paused, paused_since,
+pause_reason (or, on the probe that resumes, why) and resume_at. The apply command runs after every probe with the account to run
 on (its id) as its last argument, and CLAUDE_SWITCH_FROM (the account before), CLAUDE_SWITCH_PRIMARY,
 CLAUDE_SWITCH_FALLBACK and CLAUDE_SWITCH_UNTIL (the primary's latest reset among its full windows, Unix seconds;
 empty when on the primary) in its environment: it must be idempotent (e.g. refresh short-lived marks, change a
@@ -159,13 +168,39 @@ def decide(on: str, recs: dict, sw: dict) -> tuple[str, str | None]:
     return F, None
 
 
+def room_at(rec: dict, back: float) -> float | None:
+    """When the account has room again (under `back` in every window): its latest reset among the full ones; None
+    when that can't be known (refused, no reading)."""
+    if refused(rec) or not rec.get("windows"):
+        return None
+    full = [w.get("resets_at") or 0 for w in rec["windows"].values()
+            if w.get("status") == "rejected" or w["utilization"] * 100 >= back]
+    return max(full) if full else 0.0
+
+
 def plan(conf: dict, recs: dict, before: dict, now: float) -> dict:
     """Where the hive runs after these readings: the "switch" record, before the apply command runs."""
     sw = conf["switch"]
     P, F = sw["primary"], sw["fallback"]
+    at, back = float(sw.get("at", 95)), float(sw.get("back_under", float(sw.get("at", 95)) - 5))
     old = before if isinstance(before, dict) else {}
     on_before = old.get("on") if old.get("on") in (P, F) else P
     on, why = decide(on_before, recs, sw)
+    paused, pause_why = bool(old.get("paused")), old.get("pause_reason")
+    if sw.get("pause"):
+        r = recs.get(on) or {}
+        if paused and fresh(r) and not hot(r, back):
+            pct, win, _ = peak(r)
+            paused, pause_why = False, f"{r.get('name') or on} has room again ({pct:.0f}% of its {win} limit)"
+        elif not paused and (refused(r) or (fresh(r) and hot(r, at))):
+            paused = True
+            pause_why = "both Claude accounts are at their limits: " + "; ".join(
+                (f"{a.get('name') or k}'s login is refused" if refused(a) else
+                 f"{a.get('name') or k} at {peak(a)[0]:.0f}% of its {peak(a)[1]} limit"
+                 + (" (extra usage)" if a.get("using_overage") else ""))
+                for k, a in ((P, recs.get(P) or {}), (F, recs.get(F) or {})))
+        if paused:   # it stays where it was while paused; a move costs minutes, and decide picks again at the resume
+            on, why = on_before, None
     p = recs.get(P) or {}
     full = [w.get("resets_at") for w in (p.get("windows") or {}).values()
             if w.get("resets_at") and (w.get("status") == "rejected"
@@ -174,28 +209,53 @@ def plan(conf: dict, recs: dict, before: dict, now: float) -> dict:
     rec = {"on": on, "primary": P, "fallback": F, "at": sw.get("at", 95), "from": on_before,
            "since": now if on != on_before else old.get("since", now),
            "reason": why if on != on_before else old.get("reason"), "until": until}
-    if sw.get("apply"):
+    if sw.get("pause"):
+        rooms = [t for t in (room_at(recs.get(k) or {}, back) for k in (P, F)) if t is not None]
+        rec.update(paused=paused, paused_since=(old.get("paused_since") or now) if paused else None,
+                   pause_reason=pause_why if paused or old.get("paused") else None,
+                   resume_at=(min(rooms) or None) if paused and rooms else None)
+    if sw.get("apply") or sw.get("pause"):
         rec["applying"] = True
-        if on == on_before and "applied" in old:   # the last outcome stands until this one is known
-            rec["applied"], rec["detail"] = old["applied"], old.get("detail", "")
+        if on == on_before and paused == bool(old.get("paused")) and "applied" in old:
+            rec["applied"], rec["detail"] = old["applied"], old.get("detail", "")   # until this one's is known
     return rec
 
 
+def run(cmd: list[str], env: dict, timeout: float) -> tuple[bool, str]:
+    """Run a switch command: did it succeed, and its last line of output."""
+    try:
+        r = subprocess.run(cmd, env={**os.environ, **env}, capture_output=True, text=True, timeout=timeout)
+        lines = [x for x in (r.stdout + r.stderr).splitlines() if x.strip()]
+        return r.returncode == 0, (lines[-1] if lines else "")[:300]
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"{type(e).__name__}: {e}"[:300]
+
+
 def apply(conf: dict, rec: dict) -> dict:
-    """Run the apply command for this switch record; the record with its outcome."""
+    """Run the apply and pause commands for this switch record; the record with their outcome."""
     sw, rec = conf["switch"], dict(rec)
     on, on_before, why = rec["on"], rec.pop("from"), rec["reason"]
     if rec.pop("applying", False):
-        env = {**os.environ, "CLAUDE_SWITCH_FROM": on_before, "CLAUDE_SWITCH_PRIMARY": rec["primary"],
-               "CLAUDE_SWITCH_FALLBACK": rec["fallback"], "CLAUDE_SWITCH_UNTIL": str(int(rec["until"])) if rec["until"] else ""}
-        try:
-            r = subprocess.run([*sw["apply"], on], env=env, capture_output=True, text=True,
-                               timeout=float(sw.get("apply_timeout", 1500)))
-            lines = [x for x in (r.stdout + r.stderr).splitlines() if x.strip()]
-            rec["applied"], rec["detail"] = r.returncode == 0, (lines[-1] if lines else "")[:300]
-        except (OSError, subprocess.SubprocessError) as e:
-            rec["applied"], rec["detail"] = False, f"{type(e).__name__}: {e}"[:300]
+        ok, detail = True, ""
+        pause_env = {"CLAUDE_PAUSE_REASON": rec.get("pause_reason") or "",
+                     "CLAUDE_PAUSE_UNTIL": str(int(rec["resume_at"])) if rec.get("resume_at") else ""}
+        if rec.get("paused"):
+            ok, detail = run([*sw["pause"], "stop"], pause_env, float(sw.get("pause_timeout", 300)))
+        else:
+            if sw.get("apply"):
+                ok, detail = run([*sw["apply"], on], {
+                    "CLAUDE_SWITCH_FROM": on_before, "CLAUDE_SWITCH_PRIMARY": rec["primary"],
+                    "CLAUDE_SWITCH_FALLBACK": rec["fallback"],
+                    "CLAUDE_SWITCH_UNTIL": str(int(rec["until"])) if rec["until"] else ""},
+                    float(sw.get("apply_timeout", 1500)))
+            if sw.get("pause"):   # after the move: the hive resumes on the account it should run on
+                pok, pdetail = run([*sw["pause"], "resume"], pause_env, float(sw.get("pause_timeout", 300)))
+                if not pok or pdetail:
+                    ok, detail = ok and pok, "; ".join(x for x in (detail, pdetail) if x)[:300]
+        rec["applied"], rec["detail"] = ok, detail
     print(f"switch: on {on}" + (f" (was {on_before}: {why})" if on != on_before else "")
+          + (f"; PAUSED since {time.strftime('%H:%M', time.gmtime(rec['paused_since']))}: {rec.get('pause_reason')}"
+             if rec.get("paused") else "")
           + (f"; apply {'ok' if rec.get('applied') else 'FAILED'}: {rec.get('detail')}" if "applied" in rec else ""),
           flush=True)
     return rec

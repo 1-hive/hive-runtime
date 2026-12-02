@@ -210,6 +210,69 @@ echo "marks and gateways on $1"
           "it; a failed apply is kept")
 
 
+def pausing():
+    """No account has room: the hive pauses where it is (no move), and resumes once one is under 90 %."""
+    mod = load()
+    sw = {"primary": "hive", "fallback": "andy", "at": 95, "back_under": 90, "pause": ["p"]}
+    conf = {"switch": sw}
+    R1, R2 = 1796155800, 1796170000
+    plan = lambda old, h, a: mod.plan(conf, {"hive": h, "andy": a}, old, 500.0)
+    s = plan({"on": "hive"}, rec("hive", 1.0, over=True, reset=R1), rec("andy", 0.95, reset=R2))
+    assert s["paused"] and s["on"] == "hive" and s["paused_since"] == 500.0 and s["resume_at"] == R1, s
+    assert s["pause_reason"] == ("both Claude accounts are at their limits: Hive's Claude at 100% of its 5-hour limit "
+                                 "(extra usage); Andy's Claude at 95% of its 5-hour limit"), s["pause_reason"]
+    s2 = mod.plan(conf, {"hive": rec("hive", 1.0, over=True), "andy": rec("andy", 0.97)}, s, 800.0)
+    assert s2["paused"] and s2["paused_since"] == 500.0 and s2["on"] == "hive", "still no room: stays paused"
+    stale = {"id": "andy", "checked_at": 100.0, "read_at": 50.0, "error": "the probe took over 120 s",
+             "windows": rec("andy", 0.02)["windows"]}
+    assert plan(s, rec("hive", 1.0, over=True, fresh=False), stale)["paused"], "no fresh reading: no change"
+    s3 = plan(s, rec("hive", 1.0, over=True), rec("andy", 0.02))
+    assert not s3["paused"] and s3["on"] == "andy" and s3["from"] == "hive" and s3["paused_since"] is None, s3
+    assert s3["pause_reason"] == "Andy's Claude has room again (30% of its weekly limit)" and s3["resume_at"] is None, s3
+    assert plan(s3 | {"from": None}, rec("hive", 1.0, over=True), rec("andy", 0.5))["pause_reason"] is None, \
+        "the resume's reason is told once"
+    s4 = plan({"on": "andy"}, rec("hive", 0.2, week=1.0, over=True), rec("andy", 0.96))
+    assert s4["paused"] and s4["on"] == "andy", "the fallback full, the primary on extra usage: paused, no move back"
+    s5 = plan(s4, rec("hive", 0.2, week=1.0, over=True), rec("andy", 0.01))
+    assert not s5["paused"] and s5["on"] == "andy" and s5["from"] == "andy", "the fallback resets: resumes there"
+    s6 = plan({"on": "hive"}, rec("hive", 0.96), rec("andy", 0.93))
+    assert s6["paused"] and s6["on"] == "hive", "the fallback's last few percent aren't room: paused"
+    assert not plan(s6, rec("hive", 0.01), rec("andy", 0.93))["paused"], "the primary resets: resumes on it"
+    dead = {"id": "hive", "name": "Hive's Claude", "checked_at": 100.0, "error": "401 OAuth access token has been revoked"}
+    s7 = plan({"on": "hive"}, dead, rec("andy", 0.99))
+    assert s7["paused"] and "Hive's Claude's login is refused" in s7["pause_reason"], s7
+    assert "paused" not in mod.plan({"switch": {k: v for k, v in sw.items() if k != "pause"}},
+                                    {"hive": rec("hive", 1.0, over=True), "andy": rec("andy", 0.97)}, {"on": "hive"}, 1.0)
+
+    # the commands: paused, only the pause command runs ("stop"); resumed, the apply command, then "resume"
+    tmp = Path(tempfile.mkdtemp(prefix="claude-pause-"))
+    log = tmp / "calls"
+    cmd = tmp / "cmd"
+    cmd.write_text(f"""#!/bin/sh
+echo "$0 $* reason=$CLAUDE_PAUSE_REASON until=$CLAUDE_PAUSE_UNTIL" >> {log}
+[ "$2" = resume ] && [ -f {tmp}/was-paused ] && {{ rm {tmp}/was-paused; echo "resumed 26 processes"; }}
+[ "$2" = stop ] && touch {tmp}/was-paused
+exit 0
+""")
+    cmd.chmod(0o755)
+    conf2 = {"switch": {**sw, "pause": [str(cmd), "pause"], "apply": [str(cmd), "apply"]}}
+    a = mod.apply(conf2, s)
+    assert a["applied"] and "from" not in a and "applying" not in a, a
+    calls = log.read_text().splitlines()
+    assert calls == [f"{cmd} pause stop reason={s['pause_reason']} until={R1}"], calls
+    a3 = mod.apply(conf2, s3)
+    calls = log.read_text().splitlines()[1:]
+    assert [c.split(" reason=")[0] for c in calls] == [f"{cmd} apply andy", f"{cmd} pause resume"], calls
+    assert a3["applied"] and a3["detail"] == "resumed 26 processes", a3
+    log.unlink()
+    a5 = mod.apply(conf2, s5)
+    assert [c.split(" reason=")[0] for c in log.read_text().splitlines()] == [f"{cmd} apply andy", f"{cmd} pause resume"]
+    assert a5["detail"] == "" and a5["applied"], "nothing to resume: no news"
+    print("PASSED: no account with room pauses the hive where it is (only the pause command runs); it resumes on the "
+          "account with room under 90 %: the apply command, then the pause command's resume")
+
+
 if __name__ == "__main__":
     main()
     switching()
+    pausing()
