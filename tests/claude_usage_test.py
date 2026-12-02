@@ -128,6 +128,10 @@ def switching():
     assert d("andy", rec("hive", 0.96), rec("andy", 0.95)) == (
         "hive", "Andy's Claude is near its limit too (95% of its 5-hour limit)"), "nowhere left to go: back"
     assert d("hive", rec("hive", 0.97), rec("andy", 0.96)) == ("hive", None), "no room on the fallback: stays"
+    assert d("hive", rec("hive", 1.0, over=True), rec("andy", 0.93)) == ("hive", None), \
+        "the fallback has only a few percent left: not worth a move (2026-12-02)"
+    assert d("hive", rec("hive", 1.0, over=True), rec("andy", 0.89))[0] == "andy", "under 90: room"
+    assert d("andy", rec("hive", 0.97), rec("andy", 0.93)) == ("andy", None), "once there, it stays until 95"
     assert d("andy", rec("hive", 0.03, fresh=False, error="the probe took over 120 s"), rec("andy", 0.2)) == ("andy", None), \
         "the primary's probe failed: no move"
     assert d("hive", rec("hive", 0.5, fresh=False, error="the probe took over 120 s"), rec("andy", 0.2)) == ("hive", None)
@@ -158,6 +162,7 @@ print(json.dumps(ev[t[-1]])); print(json.dumps({{"type": "result", "is_error": F
     apply = tmp / "apply"
     apply.write_text(f"""#!/bin/sh
 echo "$1 from=$CLAUDE_SWITCH_FROM until=$CLAUDE_SWITCH_UNTIL p=$CLAUDE_SWITCH_PRIMARY f=$CLAUDE_SWITCH_FALLBACK" >> {tmp}/calls
+cp {tmp}/out.json {tmp}/during.json
 [ -f {tmp}/fail ] && {{ echo "protocosmo: order set failed"; exit 1; }}
 echo "marks and gateways on $1"
 """)
@@ -178,22 +183,31 @@ echo "marks and gateways on $1"
     s2 = run()
     assert s2["on"] == "andy" and s2["reason"] == "Hive's Claude at 96% of its 5-hour limit" and s2["until"] == 1796155800, s2
     assert s2["since"] > s1["since"] and s2["detail"] == "marks and gateways on andy"
+    during = json.loads((tmp / "during.json").read_text())
+    assert during["switch"]["on"] == "andy" and during["switch"]["applying"] is True and "applied" not in during["switch"] \
+        and during["accounts"][0]["windows"]["five_hour"]["utilization"] == 0.96, "the Floor sees the move while it runs"
+    assert "applying" not in s2 and "from" not in s2 and "from" not in during["switch"], s2
     s3 = run()
     assert s3["on"] == "andy" and s3["since"] == s2["since"] and s3["reason"] == s2["reason"], "stays, same since"
     (tmp / "fail").write_text("")
     s4 = run()
     assert s4["on"] == "andy" and s4["applied"] is False and "order set failed" in s4["detail"], s4
     (tmp / "fail").unlink()
+    run()
+    during = json.loads((tmp / "during.json").read_text())["switch"]
+    assert during["applying"] and during["applied"] is False and "order set failed" in during["detail"], \
+        "a retry keeps showing the last failure until it ends"
     readings(info(0.02, reset=1796173800), info(0.1))
     s5 = run()
     assert s5["on"] == "hive" and s5["reason"] == "Hive's Claude is under 90% again" and s5["until"] is None, s5
     calls = (tmp / "calls").read_text().splitlines()
     assert calls[0] == "hive from=hive until= p=hive f=andy", calls
     assert calls[1] == "andy from=hive until=1796155800 p=hive f=andy", calls
-    assert calls[2].startswith("andy from=andy") and calls[4].startswith("hive from=andy until="), calls
+    assert calls[2].startswith("andy from=andy") and calls[5].startswith("hive from=andy until="), calls
     assert SECRET not in out.read_text()
-    print("PASSED: the hive moves to the fallback at 95 %, stays until the primary is under 90 %, returns; "
-          "the apply command runs every time with the account; a failed apply is kept")
+    print("PASSED: the hive moves to the fallback at 95 % when it has room (under 90 %), stays until the primary is "
+          "under 90 %, returns; the apply command runs every time with the account; the readings are written before "
+          "it; a failed apply is kept")
 
 
 if __name__ == "__main__":

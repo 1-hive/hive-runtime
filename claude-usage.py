@@ -10,9 +10,13 @@ accounts.json: {"accounts": [{"id": "hive", "name": "Hive's Claude", "token_file
 
 With "switch", the hive moves off the primary account before it runs into extra usage: when one of the primary's
 windows reaches `at` percent (or it is past a limit, on extra usage, or its login is refused) and the fallback is
-below `at`, the hive runs on the fallback; when every window of the primary is under `back_under` percent again
-(after its reset), it returns. When the fallback reaches `at` too, the hive returns to the primary (there is no
-account left to move to; the Floor shows both). The apply command runs after every probe with the account to run
+under `back_under` percent, the hive runs on the fallback; when every window of the primary is under `back_under`
+percent again (after its reset), it returns. When the fallback reaches `at` too, the hive returns to the primary
+(there is no account left to move to; the Floor shows both), and it moves again only once the fallback is under
+`back_under`: a move costs minutes of OpenClaw calls, so it isn't made for the last few percent of an account
+(2026-12-02: the fallback at 93 % took the hive, only to send it back at 95 %). The readings are written before the
+apply command runs (it can take many minutes; the switch carries "applying": true until it ends), and again after
+with its outcome. The apply command runs after every probe with the account to run
 on (its id) as its last argument, and CLAUDE_SWITCH_FROM (the account before), CLAUDE_SWITCH_PRIMARY,
 CLAUDE_SWITCH_FALLBACK and CLAUDE_SWITCH_UNTIL (the primary's latest reset among its full windows, Unix seconds;
 empty when on the primary) in its environment: it must be idempotent (e.g. refresh short-lived marks, change a
@@ -138,7 +142,7 @@ def decide(on: str, recs: dict, sw: dict) -> tuple[str, str | None]:
     at, back = float(sw.get("at", 95)), float(sw.get("back_under", float(sw.get("at", 95)) - 5))
     p, f = recs.get(P) or {}, recs.get(F) or {}
     pn, fn = p.get("name") or P, f.get("name") or F
-    room = fresh(f) and not hot(f, at)
+    room = fresh(f) and not hot(f, back)   # to move there; once there, it stays until `at`
     if on != F:
         if fresh(p) and hot(p, at) and room:
             pct, win, _ = peak(p)
@@ -155,8 +159,8 @@ def decide(on: str, recs: dict, sw: dict) -> tuple[str, str | None]:
     return F, None
 
 
-def switch(conf: dict, recs: dict, before: dict, now: float) -> dict:
-    """Decide where the hive runs and run the apply command; the "switch" record for the output."""
+def plan(conf: dict, recs: dict, before: dict, now: float) -> dict:
+    """Where the hive runs after these readings: the "switch" record, before the apply command runs."""
     sw = conf["switch"]
     P, F = sw["primary"], sw["fallback"]
     old = before if isinstance(before, dict) else {}
@@ -167,12 +171,23 @@ def switch(conf: dict, recs: dict, before: dict, now: float) -> dict:
             if w.get("resets_at") and (w.get("status") == "rejected"
                                       or w["utilization"] * 100 >= float(sw.get("back_under", float(sw.get("at", 95)) - 5)))]
     until = max(full) if on == F and full else None
-    rec = {"on": on, "primary": P, "fallback": F, "at": sw.get("at", 95),
+    rec = {"on": on, "primary": P, "fallback": F, "at": sw.get("at", 95), "from": on_before,
            "since": now if on != on_before else old.get("since", now),
            "reason": why if on != on_before else old.get("reason"), "until": until}
     if sw.get("apply"):
-        env = {**os.environ, "CLAUDE_SWITCH_FROM": on_before, "CLAUDE_SWITCH_PRIMARY": P, "CLAUDE_SWITCH_FALLBACK": F,
-               "CLAUDE_SWITCH_UNTIL": str(int(until)) if until else ""}
+        rec["applying"] = True
+        if on == on_before and "applied" in old:   # the last outcome stands until this one is known
+            rec["applied"], rec["detail"] = old["applied"], old.get("detail", "")
+    return rec
+
+
+def apply(conf: dict, rec: dict) -> dict:
+    """Run the apply command for this switch record; the record with its outcome."""
+    sw, rec = conf["switch"], dict(rec)
+    on, on_before, why = rec["on"], rec.pop("from"), rec["reason"]
+    if rec.pop("applying", False):
+        env = {**os.environ, "CLAUDE_SWITCH_FROM": on_before, "CLAUDE_SWITCH_PRIMARY": rec["primary"],
+               "CLAUDE_SWITCH_FALLBACK": rec["fallback"], "CLAUDE_SWITCH_UNTIL": str(int(rec["until"])) if rec["until"] else ""}
         try:
             r = subprocess.run([*sw["apply"], on], env=env, capture_output=True, text=True,
                                timeout=float(sw.get("apply_timeout", 1500)))
@@ -184,6 +199,15 @@ def switch(conf: dict, recs: dict, before: dict, now: float) -> dict:
           + (f"; apply {'ok' if rec.get('applied') else 'FAILED'}: {rec.get('detail')}" if "applied" in rec else ""),
           flush=True)
     return rec
+
+
+def write(out: Path, body: dict) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(out.parent, 0o755)
+    tmp = out.with_suffix(".tmp")
+    tmp.write_text(json.dumps(body, indent=1) + "\n")
+    os.chmod(tmp, 0o644)
+    tmp.replace(out)
 
 
 def main() -> None:
@@ -224,13 +248,10 @@ def main() -> None:
               + (" (extra usage)" if rec.get("using_overage") else "")), flush=True)
     body = {"v": 1, "at": time.time(), "accounts": accounts}
     if conf.get("switch"):
-        body["switch"] = switch(conf, {a["id"]: a for a in accounts}, prev.get("switch") or {}, time.time())
-    out.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(out.parent, 0o755)
-    tmp = out.with_suffix(".tmp")
-    tmp.write_text(json.dumps(body, indent=1) + "\n")
-    os.chmod(tmp, 0o644)
-    tmp.replace(out)
+        rec = plan(conf, {a["id"]: a for a in accounts}, prev.get("switch") or {}, time.time())
+        write(out, {**body, "switch": {k: v for k, v in rec.items() if k != "from"}})   # the Floor sees it now
+        body["switch"] = apply(conf, rec)
+    write(out, body)
 
 
 if __name__ == "__main__":
