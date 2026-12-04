@@ -14,6 +14,10 @@
 # writes the model that wrote it there (claude-result.py: nothing when the output doesn't say). When every account
 # is limited, that is the last limit message (the supervisor's capacity check reads it as one). Without token files
 # the call runs once, as configured.
+# The order can be set from outside: CLAUDE_FAILOVER_ORDER (default $CLAUDE_FAILOVER_STATE/claude-order), a file of
+# one line, "<until, Unix seconds> <token file name> <token file name> ...", puts those token files first, in that
+# order, and the others after them, until then (a deployment's account switch writes it, and rewrites it while it
+# holds; when it stops, the files' own order is back by itself). Limited marks still come on top of it.
 # `claude-failover.sh --pick` prints the token file to use now (for an interactive session started elsewhere).
 set -uo pipefail
 STATE=${CLAUDE_FAILOVER_STATE:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
@@ -24,6 +28,16 @@ TOKENS=()
 for f in "${FILES[@]}"; do [ -s "$f" ] && TOKENS+=("$f"); done
 mkdir -p "$STATE" 2>/dev/null || true
 now=$(date +%s)
+# The preferred order, while it holds: its token files first (by name, in its order), then the rest.
+PREF=${CLAUDE_FAILOVER_ORDER:-$STATE/claude-order}
+if [ -s "$PREF" ] && read -r until names < "$PREF" && [ "${until:-0}" -gt "$now" ] 2>/dev/null; then
+  sorted=()
+  for n in $names; do for f in "${TOKENS[@]}"; do
+    [ "$(basename "$f")" = "$n" ] && [[ " ${sorted[*]} " != *" $f "* ]] && sorted+=("$f")
+  done; done
+  for f in "${TOKENS[@]}"; do [[ " ${sorted[*]} " == *" $f "* ]] || sorted+=("$f"); done
+  TOKENS=("${sorted[@]}")
+fi
 
 mark() { echo "$STATE/claude-limited.$(basename "$1")"; }
 limited() { local m; m=$(mark "$1"); [ -s "$m" ] && [ "$(cat "$m" 2>/dev/null || echo 0)" -gt "$now" ] 2>/dev/null; }

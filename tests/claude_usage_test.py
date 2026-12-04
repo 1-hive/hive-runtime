@@ -92,7 +92,7 @@ else:
     assert acc["andy"]["read_at"] == acc["andy"]["checked_at"] and acc["andy"]["used_by"] == ["fallback"]
     assert acc["hive"]["using_overage"] is True and acc["hive"]["name"] == "Hive's Claude"
     assert acc["old"]["error"].startswith("Not logged in") and "windows" not in acc["old"]
-    assert acc["gone"]["error"].startswith("can't read its token file"), acc["gone"]
+    assert acc["gone"]["unmeasured"] == "no token stored yet" and not acc["gone"].get("error"), acc["gone"]
     print(p.stdout.strip())
     # the hive's token is refused at the next probe: its error, and the last good reading with when it was taken
     (tmp / "token-b").write_text(SECRET + "revoked\n")
@@ -315,8 +315,46 @@ def three_accounts():
           "with room, pause when none has room, resume where there is")
 
 
+def accounts_set_up_and_limits():
+    """An account without a token waits in the order (never taken, left at once if it was on it); an account's own
+    `at`/`back_under`; `until` is when the first earlier account has room; `full` lists what the bots must skip."""
+    mod = load()
+    sw = {"order": ["hive", "andy", "personal"], "at": 95, "back_under": 90, "pause": ["p"]}
+    waiting = {"id": "personal", "name": "Personal's Claude", "checked_at": 100.0, "unmeasured": "no token stored yet"}
+    d = lambda on, h, a, q: mod.decide(on, {"hive": h, "andy": a, "personal": q}, sw)
+    assert d("andy", rec("hive", 1.0), rec("andy", 0.96), waiting) == ("hive", "Andy's Claude is near its limit too "
+                                                                       "(96% of its 5-hour limit)"), "never to one not set up"
+    assert d("personal", rec("hive", 1.0), rec("andy", 0.5), waiting)[0] == "andy", "off one not set up at once"
+    assert d("personal", rec("hive", 1.0), rec("andy", 0.93), waiting)[0] == "andy", \
+        "off one not set up even to one without room"
+    s = mod.plan({"switch": sw}, {"hive": rec("hive", 1.0, over=True), "andy": rec("andy", 0.97), "personal": waiting},
+                 {"on": "andy"}, 500.0)
+    assert s["paused"] and s["pause_reason"].startswith("both Claude accounts are at their limits"), s
+    assert mod.room_at(waiting, 90) is None
+
+    own = dict(rec("personal", 0.72), at=70)   # its owner keeps 30 % for himself
+    assert mod.limits(sw, own) == (70.0, 65.0) and mod.limits(sw, {"at": 70, "back_under": 50}) == (70.0, 50.0)
+    assert mod.limits(sw, {"back_under": 80}) == (95.0, 80.0) and mod.limits(sw) == (95.0, 90.0)
+    assert d("andy", rec("hive", 1.0), rec("andy", 0.96), own)[0] == "hive", "personal at its own 70: no room there"
+    assert d("andy", rec("hive", 1.0), rec("andy", 0.96), dict(rec("personal", 0.6), at=70))[0] == "personal"
+    assert d("personal", rec("hive", 1.0), rec("andy", 0.96), dict(rec("personal", 0.66), at=70))[0] == "personal"
+    assert d("personal", rec("hive", 1.0), rec("andy", 0.96), dict(rec("personal", 0.71), at=70))[0] == "hive"
+
+    h = rec("hive", 0.5, week=1.0)
+    h["windows"]["seven_day"]["resets_at"] = 1797000000.0
+    a = rec("andy", 1.0, over=True, reset=1796200000.0)
+    s = mod.plan({"switch": sw}, {"hive": h, "andy": a, "personal": rec("personal", 0.1)}, {"on": "personal"}, 500.0)
+    assert s["on"] == "personal" and s["until"] == 1796200000.0, f"the earliest of the two: Andy's 5-hour ({s})"
+    assert s["full"] == ["hive", "andy"], s
+    s = mod.plan({"switch": sw}, {"hive": rec("hive", 0.1), "andy": a, "personal": waiting}, {"on": "hive"}, 500.0)
+    assert s["on"] == "hive" and s["until"] is None and s["full"] == ["andy", "personal"], s
+    print("PASSED: an account without a token waits in the order; an account's own limits; until is the first "
+          "earlier account's room; full lists the accounts the bots skip")
+
+
 if __name__ == "__main__":
     main()
     switching()
     pausing()
     three_accounts()
+    accounts_set_up_and_limits()

@@ -9,8 +9,11 @@ accounts.json: {"accounts": [{"id": "hive", "name": "Hive's Claude", "token_file
                            "apply": ["/path/to/apply-command"], "apply_timeout": 1500}}
 
 "order" lists the accounts the hive may run on, first choice first (the older "primary" and "fallback" are read as
-an order of two). An account may say its "provider" (default "anthropic"); only Anthropic accounts are probed, and
-only they belong in "order" (another provider's account is listed, with an error, for the Floor).
+an order of two). An account may say its "provider" (default "anthropic"); only Anthropic accounts are probed. An
+account that can't be probed, because it is another provider's or its token file isn't there yet, is listed as
+"unmeasured" (with why), not as an error: the hive never moves to it, moves off it, and the Floor shows it as not
+set up. So an account can wait in "order" until its token is stored. An account may also set its own "at" and
+"back_under" (e.g. a personal subscription its owner also uses: "at": 70), which override the switch's for it.
 
 With "switch", the hive moves off an account before it runs into extra usage: when one of the windows of the
 account it runs on reaches `at` percent (or it is past a limit, on extra usage, or its login is refused), the hive
@@ -32,8 +35,11 @@ command runs, then the pause command with "resume". The pause command runs after
 expected to have room, Unix seconds) are in its environment. The "switch" carries paused, paused_since,
 pause_reason (or, on the probe that resumes, why) and resume_at. The apply command runs after every probe with the account to run
 on (its id) as its last argument, and CLAUDE_SWITCH_FROM (the account before), CLAUDE_SWITCH_PRIMARY (the
-first in the order), CLAUDE_SWITCH_FALLBACK (the second), CLAUDE_SWITCH_ORDER (all, space-separated) and CLAUDE_SWITCH_UNTIL (the primary's latest reset among its full windows, Unix seconds;
-empty when on the primary) in its environment: it must be idempotent (e.g. refresh short-lived marks, change a
+first in the order), CLAUDE_SWITCH_FALLBACK (the second), CLAUDE_SWITCH_ORDER (all, space-separated), CLAUDE_SWITCH_FULL (the accounts of the order other than
+the one to run on that are full or can't be used: at their `at`, past a limit, on extra usage, refused or not set
+up; the apply command leaves them out of fallback orders, so an agent that runs out doesn't fall onto extra usage)
+and CLAUDE_SWITCH_UNTIL (when the first of the accounts before the one it runs on has room again, Unix seconds;
+empty when on the first) in its environment: it must be idempotent (e.g. refresh short-lived marks, change a
 gateway's login order only when it differs). The decision, and whether the apply command succeeded, go into the
 output's "switch".
 
@@ -156,9 +162,30 @@ def order_of(sw: dict) -> list[str]:
     return [x for x in dict.fromkeys(order) if x]
 
 
-def limits(sw: dict) -> tuple[float, float]:
+def limits(sw: dict, rec: dict | None = None) -> tuple[float, float]:
+    """(at, back_under): the account's own ("at", "back_under" in its reading, from accounts.json), else the
+    switch's. An account with only its own `at` returns under `at` - 5."""
+    rec = rec or {}
+    if rec.get("at") is not None:
+        at = float(rec["at"])
+        return at, float(rec.get("back_under") if rec.get("back_under") is not None else at - 5)
     at = float(sw.get("at", 95))
-    return at, float(sw.get("back_under", at - 5))
+    return at, float(rec.get("back_under") if rec.get("back_under") is not None else sw.get("back_under", at - 5))
+
+
+def unmeasured(rec: dict) -> bool:
+    """Not probed: another provider's account, or no token stored yet. The hive never runs on it."""
+    return bool(rec.get("unmeasured"))
+
+
+def full(rec: dict, sw: dict) -> bool:
+    """Can't take the hive (or keep it): not set up, refused, or at its `at` (or on extra usage)."""
+    return unmeasured(rec) or refused(rec) or (fresh(rec) and hot(rec, limits(sw, rec)[0]))
+
+
+def room(rec: dict, sw: dict) -> bool:
+    """Can take the hive: read now, and under its `back_under` in every window (a move costs minutes)."""
+    return fresh(rec) and not unmeasured(rec) and not hot(rec, limits(sw, rec)[1])
 
 
 def decide(on: str, recs: dict, sw: dict) -> tuple[str, str | None]:
@@ -168,39 +195,43 @@ def decide(on: str, recs: dict, sw: dict) -> tuple[str, str | None]:
     room (under `back_under`: a move costs minutes, not worth an account's last few percent) takes it. With none,
     it goes back to the first whose login works (nothing left to move to; with "pause", plan() pauses instead)."""
     order = order_of(sw)
-    at, back = limits(sw)
     rec = lambda k: recs.get(k) or {}
     name = lambda k: rec(k).get("name") or k
-    room = lambda k: fresh(rec(k)) and not hot(rec(k), back)
-    full = lambda k: refused(rec(k)) or (fresh(rec(k)) and hot(rec(k), at))
     i = order.index(on) if on in order else 0
     on = order[i]
     for k in order[:i]:
-        if room(k):
-            return k, f"{name(k)} is under {back:.0f}% again"
-    if not full(on):
+        if room(rec(k), sw):
+            return k, f"{name(k)} is under {limits(sw, rec(k))[1]:.0f}% again"
+    if not full(rec(on), sw):
         return on, None
     r = rec(on)
-    if refused(r):
+    if unmeasured(r):
+        why = f"{name(on)} isn't set up ({r['unmeasured']})"
+    elif refused(r):
         why = f"{name(on)}'s login is refused"
     else:
         pct, win, _ = peak(r)
-        why = (f"{name(on)} is on extra usage" if r.get("using_overage") and pct < at
+        why = (f"{name(on)} is on extra usage" if r.get("using_overage") and pct < limits(sw, r)[0]
                else f"{name(on)} at {pct:.0f}% of its {win} limit")
     for k in order[i + 1:]:
-        if room(k):
+        if room(rec(k), sw):
             return k, why
-    for k in order[:i]:
-        if not refused(rec(k)):
-            return k, (f"{name(on)} is near its limit too ({peak(r)[0]:.0f}% of its {peak(r)[1]} limit)"
-                       if not refused(r) else f"{name(on)}'s login is refused")
+    near = (f"{name(on)} is near its limit too ({peak(r)[0]:.0f}% of its {peak(r)[1]} limit)"
+            if fresh(r) and not refused(r) else why)
+    if unmeasured(r):   # it must leave one that isn't set up: one not yet full, else any whose login works
+        for k in order:
+            if k != on and not full(rec(k), sw):
+                return k, why
+    for k in order:   # nowhere with room: back to the first whose login works (with "pause", plan() pauses)
+        if k != on and not refused(rec(k)) and not unmeasured(rec(k)) and (k in order[:i] or unmeasured(r)):
+            return k, near
     return on, None
 
 
 def room_at(rec: dict, back: float) -> float | None:
     """When the account has room again (under `back` in every window): its latest reset among the full ones; None
     when that can't be known (refused, no reading)."""
-    if refused(rec) or not rec.get("windows"):
+    if refused(rec) or unmeasured(rec) or not rec.get("windows"):
         return None
     full = [w.get("resets_at") or 0 for w in rec["windows"].values()
             if w.get("status") == "rejected" or w["utilization"] * 100 >= back]
@@ -212,37 +243,39 @@ def plan(conf: dict, recs: dict, before: dict, now: float) -> dict:
     sw = conf["switch"]
     order = order_of(sw)
     P = order[0]
-    at, back = limits(sw)
     old = before if isinstance(before, dict) else {}
     on_before = old.get("on") if old.get("on") in order else P
     on, why = decide(on_before, recs, sw)
     paused, pause_why = bool(old.get("paused")), old.get("pause_reason")
     if sw.get("pause"):
         r = recs.get(on) or {}
-        if paused and fresh(r) and not hot(r, back):
+        set_up = [k for k in order if not unmeasured(recs.get(k) or {})]
+        if paused and room(r, sw):
             pct, win, _ = peak(r)
             paused, pause_why = False, f"{r.get('name') or on} has room again ({pct:.0f}% of its {win} limit)"
-        elif not paused and (refused(r) or (fresh(r) and hot(r, at))):
+        elif not paused and full(r, sw):
             paused = True
-            pause_why = ("both Claude accounts are at their limits" if len(order) == 2 else
-                         f"all {len(order)} Claude accounts are at their limits" if len(order) > 2 else
+            pause_why = ("both Claude accounts are at their limits" if len(set_up) == 2 else
+                         f"all {len(set_up)} Claude accounts are at their limits" if len(set_up) > 2 else
                          "the Claude account is at its limit") + ": " + "; ".join(
                 (f"{a.get('name') or k}'s login is refused" if refused(a) else
                  f"{a.get('name') or k} at {peak(a)[0]:.0f}% of its {peak(a)[1]} limit"
                  + (" (extra usage)" if a.get("using_overage") else ""))
-                for k, a in ((k, recs.get(k) or {}) for k in order))
+                for k, a in ((k, recs.get(k) or {}) for k in set_up))
         if paused:   # it stays where it was while paused; a move costs minutes, and decide picks again at the resume
             on, why = on_before, None
-    p = recs.get(P) or {}
-    full = [w.get("resets_at") for w in (p.get("windows") or {}).values()
-            if w.get("resets_at") and (w.get("status") == "rejected" or w["utilization"] * 100 >= back)]
-    until = max(full) if on != P and full else None
+    # when the hive can go back: the first of the accounts before the one it runs on to have room again
+    backs = [t for t in (room_at(recs.get(k) or {}, limits(sw, recs.get(k))[1])
+                         for k in (order[:order.index(on)] if on in order else [])) if t]
+    until = min(backs) if backs else None
     rec = {"on": on, "primary": P, "fallback": order[1] if len(order) > 1 else None, "order": order,
-           "at": sw.get("at", 95), "from": on_before,
+           "full": [k for k in order if k != on and full(recs.get(k) or {}, sw)],
+           "at": sw.get("at", 95), "back_under": limits(sw)[1], "from": on_before,
            "since": now if on != on_before else old.get("since", now),
            "reason": why if on != on_before else old.get("reason"), "until": until}
     if sw.get("pause"):
-        rooms = [t for t in (room_at(recs.get(k) or {}, back) for k in order) if t is not None]
+        rooms = [t for t in (room_at(recs.get(k) or {}, limits(sw, recs.get(k))[1]) for k in order)
+                 if t is not None]
         rec.update(paused=paused, paused_since=(old.get("paused_since") or now) if paused else None,
                    pause_reason=pause_why if paused or old.get("paused") else None,
                    resume_at=(min(rooms) or None) if paused and rooms else None)
@@ -278,6 +311,7 @@ def apply(conf: dict, rec: dict) -> dict:
                 ok, detail = run([*sw["apply"], on], {
                     "CLAUDE_SWITCH_FROM": on_before, "CLAUDE_SWITCH_PRIMARY": rec["primary"],
                     "CLAUDE_SWITCH_FALLBACK": rec["fallback"] or "", "CLAUDE_SWITCH_ORDER": " ".join(rec["order"]),
+                    "CLAUDE_SWITCH_FULL": " ".join(rec.get("full") or []),
                     "CLAUDE_SWITCH_UNTIL": str(int(rec["until"])) if rec["until"] else ""},
                     float(sw.get("apply_timeout", 1500)))
             if sw.get("pause"):   # after the move: the hive resumes on the account it should run on
@@ -320,26 +354,34 @@ def main() -> None:
         rec = {"id": acc["id"], "name": acc.get("name") or acc["id"], "used_by": acc.get("used_by") or [],
                "checked_at": time.time()}
         rec["provider"] = acc.get("provider") or "anthropic"
+        for k in ("at", "back_under"):   # the account's own limits for the switch
+            if acc.get(k) is not None:
+                rec[k] = acc[k]
         token = ""
         if rec["provider"] != "anthropic":
-            rec["error"] = f"no usage reading for {rec['provider']} accounts"
+            rec["unmeasured"] = f"no usage probe for {rec['provider']} accounts"
         else:
             try:
                 token = Path(acc["token_file"]).read_text().strip()
+            except FileNotFoundError:
+                pass
             except OSError as e:
                 rec["error"] = f"can't read its token file: {e.strerror or e}"
+            if not token and not rec.get("error"):
+                rec["unmeasured"] = "no token stored yet"
         if token:
             rec.update(probe(a.claude, token))
         del token
         if rec.get("windows"):
             rec["read_at"] = rec["checked_at"]
-        else:   # keep the last good reading, marked with when it was taken
+        elif not rec.get("unmeasured"):   # keep the last good reading, marked with when it was taken
             old = before.get(acc["id"]) or {}
             for k in ("windows", "status", "limit", "resets_at", "using_overage", "overage_status", "read_at"):
                 if k in old:
                     rec.setdefault(k, old[k])
         accounts.append(rec)
-        print(f"{rec['id']}: " + (f"error: {rec['error']}" if rec.get("error") else
+        print(f"{rec['id']}: " + (f"not measured: {rec['unmeasured']}" if rec.get("unmeasured") else
+              f"error: {rec['error']}" if rec.get("error") else
               ", ".join(f"{k} {w['utilization']:.0%}" for k, w in rec.get("windows", {}).items())
               + (" (extra usage)" if rec.get("using_overage") else "")), flush=True)
     body = {"v": 1, "at": time.time(), "accounts": accounts}
