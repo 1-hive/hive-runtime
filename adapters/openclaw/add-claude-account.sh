@@ -8,6 +8,7 @@
 # MODE: add (default: after the agents' own Anthropic keys), first (the subscription first), off (remove it),
 # status (accounts and cooldowns, no secrets). add/first ask for the token (hidden); make one on any machine logged
 # in to the subscription with `claude setup-token` (sk-ant-oat01-...). It goes to OpenClaw on stdin only.
+# As root, or as the gateway's own user (no sudo then).
 # Every agent of the gateway that already has an Anthropic account gets it (GATEWAY_AGENTS="a b" to choose).
 # PROFILE=anthropic:<name> (default anthropic:andy) names the account, so a gateway can hold several: add puts a new
 # one last. TOKEN_STDIN=1 reads the token from stdin instead of the terminal (piped from where it is kept).
@@ -15,21 +16,22 @@
 set -euo pipefail
 MODE=${1:-add}
 case "$MODE" in add|first|off|status) ;; *) echo "mode: add | first | off | status" >&2; exit 2 ;; esac
-[ "$(id -u)" = 0 ] || { echo "run it with sudo" >&2; exit 2; }
 UNIT=${GATEWAY_UNIT:-openclaw-agent.service} PROFILE=${PROFILE:-anthropic:andy}
 case "$PROFILE" in anthropic:[a-z0-9-]*) ;; *) echo "PROFILE is anthropic:<name>" >&2; exit 2 ;; esac
 PID=$(systemctl show -p MainPID --value "$UNIT")
 [ -n "$PID" ] && [ "$PID" != 0 ] || { echo "$UNIT isn't running" >&2; exit 1; }
 OWNER=$(stat -c %U "/proc/$PID")
+AS=(sudo -u "$OWNER")   # root runs openclaw as the gateway's user; that user itself needs no sudo
+if [ "$(id -un)" = "$OWNER" ]; then AS=(); elif [ "$(id -u)" != 0 ]; then echo "run it with sudo, or as $OWNER" >&2; exit 2; fi
 NODE=$(readlink -f "/proc/$PID/exe")
 mapfile -t ENVV < <(tr '\0' '\n' < "/proc/$PID/environ" | grep -E '^(HOME|PATH|OPENCLAW_[A-Z_]+|TMPDIR)=')
 DIST=$(printf '%s\n' "${ENVV[@]}" | sed -n 's/^OPENCLAW_DIST=//p')
 if [ -n "$DIST" ] && [ -f "$(dirname "$DIST")/openclaw.mjs" ]; then
   OC=("$NODE" "$(dirname "$DIST")/openclaw.mjs")
 else
-  OC=("$(sudo -u "$OWNER" -H bash -lc 'command -v openclaw' </dev/null)")
+  OC=("$("${AS[@]}" env HOME="$(getent passwd "$OWNER" | cut -d: -f6)" bash -lc 'command -v openclaw' </dev/null)")
 fi
-oc() { sudo -u "$OWNER" env "${ENVV[@]}" timeout 150 "${OC[@]}" "$@"; }
+oc() { "${AS[@]}" env "${ENVV[@]}" timeout 150 "${OC[@]}" "$@"; }
 ids() {  # $1 agent: its Anthropic profile ids, from the secret-free JSON listing
   oc models auth list --agent "$1" --provider anthropic --json </dev/null 2>/dev/null | python3 -c '
 import json, sys
