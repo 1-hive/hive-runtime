@@ -50,13 +50,15 @@ setup() {
     # Claude's credential: a token file, and/or claude.env (KEY=value lines, e.g. ANTHROPIC_BASE_URL and
     # ANTHROPIC_AUTH_TOKEN for a gateway that holds the account's login).
     if [ -s "$A/claude-oauth-token" ]; then CLAUDE_CODE_OAUTH_TOKEN=$(cat "$A/claude-oauth-token"); export CLAUDE_CODE_OAUTH_TOKEN; fi
-    # A second account (claude-oauth-token.2): headless calls (chat) move to it when the first is at its usage
-    # limit (claude-failover.sh), and the session (run) starts on whichever isn't limited.
-    if [ -s "$A/claude-oauth-token.2" ]; then
-      export CLAUDE_TOKEN_FILES="$A/claude-oauth-token $A/claude-oauth-token.2" CLAUDE_FAILOVER_STATE=$D/.claude-failover
+    # More accounts (claude-oauth-token.2, .3, ...: in order of preference): headless calls (chat) move to the next
+    # when one is at its usage limit (claude-failover.sh), and the session (run) starts on the first that isn't limited.
+    TF="$A/claude-oauth-token"
+    for n in 2 3 4 5 6 7 8 9; do [ -s "$A/claude-oauth-token.$n" ] && TF="$TF $A/claude-oauth-token.$n"; done
+    if [ "$TF" != "$A/claude-oauth-token" ]; then
+      export CLAUDE_TOKEN_FILES="$TF" CLAUDE_FAILOVER_STATE=$D/.claude-failover
       CLAUDE_CODE_OAUTH_TOKEN=$(tr -d '[:space:]' < "$("$RUNTIME_DIR/claude-failover.sh" --pick)"); export CLAUDE_CODE_OAUTH_TOKEN
     fi
-    # One account or two, chat goes through claude-failover.sh: it reports the model that answered (cos.sh chat).
+    # One account or more, chat goes through claude-failover.sh: it reports the model that answered (cos.sh chat).
     CLAUDE_P="$RUNTIME_DIR/claude-failover.sh --model $MODEL --permission-mode auto --mcp-config $D/mcp.json"
     if [ -s "$A/claude.env" ]; then set -a; . "$A/claude.env"; set +a; fi
     return

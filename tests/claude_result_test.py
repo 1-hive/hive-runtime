@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -89,6 +90,27 @@ printf '%s\\n' '{json.dumps(said("claude-sonnet-5-5"))}' '{json.dumps(result("An
     env.pop("CLAUDE_FAILOVER_MODEL_FILE")
     p = subprocess.run([str(FAILOVER), "-p"], input="hello", capture_output=True, text=True, env=env)
     assert p.stdout == "Answer from two\n", p.stdout
+
+# The preferred order (an account switch's claude-order file): its token files first while it holds, then the rest;
+# an expired one is ignored; a limited mark still sends its account last.
+with tempfile.TemporaryDirectory() as d:
+    d = Path(d)
+    for n in ("t1", "t2", "t3"):
+        (d / n).write_text(n + "\n")
+    st = d / "st"
+    st.mkdir()
+    env = dict(os.environ, CLAUDE_TOKEN_FILES=f"{d}/t1 {d}/t2 {d}/t3", CLAUDE_FAILOVER_STATE=str(st))
+    pick = lambda: subprocess.run([str(FAILOVER), "--pick"], capture_output=True, text=True, env=env).stdout.strip()
+    assert pick() == f"{d}/t1"
+    (st / "claude-order").write_text(f"{int(time.time()) + 600} t3 t2\n")
+    assert pick() == f"{d}/t3", pick()
+    (st / "claude-limited.t3").write_text(f"{int(time.time()) + 600}\n")
+    assert pick() == f"{d}/t2", "t3 limited: the next in the preferred order"
+    (st / "claude-limited.t3").unlink()
+    (st / "claude-order").write_text(f"{int(time.time()) - 1} t3 t2\n")
+    assert pick() == f"{d}/t1", "an expired order is ignored"
+    (st / "claude-order").write_text(f"{int(time.time()) + 600} gone t2\n")
+    assert pick() == f"{d}/t2", "names without a token file are skipped"
 
 cos = (ROOT / "cos.sh").read_text()
 assert "[[model: %s]]" in cos and "claude-result.py" in cos
