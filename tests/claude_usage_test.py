@@ -272,7 +272,51 @@ exit 0
           "account with room under 90 %: the apply command, then the pause command's resume")
 
 
+def three_accounts():
+    """An order of three: the hive goes down the order as accounts fill, and back up as earlier ones reset."""
+    mod = load()
+    sw = {"order": ["hive", "andy", "personal"], "at": 95, "back_under": 90, "pause": ["p"]}
+    d = lambda on, h, a, q: mod.decide(on, {"hive": h, "andy": a, "personal": q}, sw)
+    assert mod.order_of({"primary": "hive", "fallback": "andy"}) == ["hive", "andy"]
+    assert d("hive", rec("hive", 0.5), rec("andy", 0.5), rec("personal", 0.1)) == ("hive", None)
+    assert d("hive", rec("hive", 0.96), rec("andy", 0.5), rec("personal", 0.1)) == (
+        "andy", "Hive's Claude at 96% of its 5-hour limit"), "the second first"
+    assert d("hive", rec("hive", 0.96), rec("andy", 0.92), rec("personal", 0.1)) == (
+        "personal", "Hive's Claude at 96% of its 5-hour limit"), "the second has no room: the third"
+    assert d("andy", rec("hive", 1.0, over=True), rec("andy", 0.96), rec("personal", 0.1)) == (
+        "personal", "Andy's Claude at 96% of its 5-hour limit")
+    assert d("andy", rec("hive", 1.0), rec("andy", 0.5), rec("personal", 0.1)) == ("andy", None)
+    assert d("personal", rec("hive", 1.0), rec("andy", 0.92), rec("personal", 0.5)) == ("personal", None), \
+        "not under 90 yet: stays"
+    assert d("personal", rec("hive", 1.0), rec("andy", 0.05), rec("personal", 0.5)) == (
+        "andy", "Andy's Claude is under 90% again"), "an earlier one resets: back to it"
+    assert d("personal", rec("hive", 0.05), rec("andy", 0.05), rec("personal", 0.5)) == (
+        "hive", "Hive's Claude is under 90% again"), "the earliest with room"
+    assert d("personal", rec("hive", 1.0, over=True), rec("andy", 0.97), rec("personal", 0.96)) == (
+        "hive", "Personal's Claude is near its limit too (96% of its 5-hour limit)"), "nowhere left: the first"
+    dead = lambda i: {"id": i, "name": f"{i.capitalize()}'s Claude", "checked_at": 100.0, "error": "401 revoked"}
+    assert d("personal", dead("hive"), rec("andy", 0.97), rec("personal", 0.96))[0] == "andy", \
+        "nowhere left: the first whose login works"
+    assert d("hive", dead("hive"), dead("andy"), rec("personal", 0.2)) == ("personal", "Hive's Claude's login is refused")
+
+    conf = {"switch": sw}
+    plan = lambda old, h, a, q: mod.plan(conf, {"hive": h, "andy": a, "personal": q}, old, 500.0)
+    s = plan({"on": "andy"}, rec("hive", 1.0, over=True), rec("andy", 0.96), rec("personal", 0.2))
+    assert not s["paused"] and s["on"] == "personal" and s["order"] == ["hive", "andy", "personal"] \
+        and s["primary"] == "hive" and s["fallback"] == "andy" and s["until"] == 1796155800, s
+    s2 = plan(s, rec("hive", 1.0, over=True), rec("andy", 0.97), rec("personal", 0.96))
+    assert s2["paused"] and s2["on"] == "personal" and s2["pause_reason"].startswith(
+        "all 3 Claude accounts are at their limits: Hive's Claude at 100%"), s2
+    s3 = plan(s2, rec("hive", 1.0, over=True), rec("andy", 0.02), rec("personal", 0.96))
+    assert not s3["paused"] and s3["on"] == "andy" and s3["from"] == "personal", "resumes on the one with room"
+    assert plan({"on": "gone"}, rec("hive", 0.2), rec("andy", 0.2), rec("personal", 0.2))["on"] == "hive", \
+        "an account no longer in the order: the first"
+    print("PASSED: three accounts: down the order as they fill (skipping one without room), back to the earliest "
+          "with room, pause when none has room, resume where there is")
+
+
 if __name__ == "__main__":
     main()
     switching()
     pausing()
+    three_accounts()

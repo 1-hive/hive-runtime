@@ -9,12 +9,15 @@
 # status (accounts and cooldowns, no secrets). add/first ask for the token (hidden); make one on any machine logged
 # in to the subscription with `claude setup-token` (sk-ant-oat01-...). It goes to OpenClaw on stdin only.
 # Every agent of the gateway that already has an Anthropic account gets it (GATEWAY_AGENTS="a b" to choose).
+# PROFILE=anthropic:<name> (default anthropic:andy) names the account, so a gateway can hold several: add puts a new
+# one last. TOKEN_STDIN=1 reads the token from stdin instead of the terminal (piped from where it is kept).
 # No restart: the next model call picks it up.
 set -euo pipefail
 MODE=${1:-add}
 case "$MODE" in add|first|off|status) ;; *) echo "mode: add | first | off | status" >&2; exit 2 ;; esac
 [ "$(id -u)" = 0 ] || { echo "run it with sudo" >&2; exit 2; }
-UNIT=${GATEWAY_UNIT:-openclaw-agent.service} PROFILE=anthropic:andy
+UNIT=${GATEWAY_UNIT:-openclaw-agent.service} PROFILE=${PROFILE:-anthropic:andy}
+case "$PROFILE" in anthropic:[a-z0-9-]*) ;; *) echo "PROFILE is anthropic:<name>" >&2; exit 2 ;; esac
 PID=$(systemctl show -p MainPID --value "$UNIT")
 [ -n "$PID" ] && [ "$PID" != 0 ] || { echo "$UNIT isn't running" >&2; exit 1; }
 OWNER=$(stat -c %U "/proc/$PID")
@@ -47,7 +50,7 @@ fi
 echo "gateway $UNIT (user $OWNER); agents:$AGENTS"
 T=
 if [ "$MODE" = add ] || [ "$MODE" = first ]; then
-  read -rsp "Claude token (input hidden): " T < /dev/tty; echo
+  if [ "${TOKEN_STDIN:-}" = 1 ]; then read -r T; else read -rsp "Claude token (input hidden): " T < /dev/tty; echo; fi
   T=$(printf '%s' "$T" | tr -d '[:space:]')
   case "$T" in sk-ant-*) ;; *) echo "that doesn't look like a Claude token (sk-ant-...); nothing stored" >&2; exit 1 ;; esac
 fi

@@ -5,16 +5,21 @@
 
 accounts.json: {"accounts": [{"id": "hive", "name": "Hive's Claude", "token_file": "/…/claude-oauth-token",
                               "used_by": ["chief of staff", "reviewer.claude", …]}, …],
-                "switch": {"primary": "hive", "fallback": "andy", "at": 95, "back_under": 90,
+                "switch": {"order": ["hive", "andy", "andy-personal-claude"], "at": 95, "back_under": 90,
                            "apply": ["/path/to/apply-command"], "apply_timeout": 1500}}
 
-With "switch", the hive moves off the primary account before it runs into extra usage: when one of the primary's
-windows reaches `at` percent (or it is past a limit, on extra usage, or its login is refused) and the fallback is
-under `back_under` percent, the hive runs on the fallback; when every window of the primary is under `back_under`
-percent again (after its reset), it returns. When the fallback reaches `at` too, the hive returns to the primary
-(there is no account left to move to; the Floor shows both), and it moves again only once the fallback is under
-`back_under`: a move costs minutes of OpenClaw calls, so it isn't made for the last few percent of an account
-(2026-12-02: the fallback at 93 % took the hive, only to send it back at 95 %). The readings are written before the
+"order" lists the accounts the hive may run on, first choice first (the older "primary" and "fallback" are read as
+an order of two). An account may say its "provider" (default "anthropic"); only Anthropic accounts are probed, and
+only they belong in "order" (another provider's account is listed, with an error, for the Floor).
+
+With "switch", the hive moves off an account before it runs into extra usage: when one of the windows of the
+account it runs on reaches `at` percent (or it is past a limit, on extra usage, or its login is refused), the hive
+runs on the next account in "order" that is under `back_under` percent; when every window of an earlier account is
+under `back_under` percent again (after its reset), it returns to that one. When the last account with room reaches
+`at` too, the hive returns to the first whose login works (there is no account left to move to; the Floor shows
+them all), and it moves again only once another is under `back_under`: a move costs minutes of OpenClaw calls, so
+it isn't made for the last few percent of an account (2026-12-02: the fallback at 93 % took the hive, only to send
+it back at 95 %). Of two accounts, the first is the primary and the second the fallback. The readings are written before the
 apply command runs (it can take many minutes; the switch carries "applying": true until it ends), and again after
 with its outcome.
 
@@ -26,8 +31,8 @@ command runs, then the pause command with "resume". The pause command runs after
 "resume" otherwise), so it must be idempotent; CLAUDE_PAUSE_REASON and CLAUDE_PAUSE_UNTIL (when an account is
 expected to have room, Unix seconds) are in its environment. The "switch" carries paused, paused_since,
 pause_reason (or, on the probe that resumes, why) and resume_at. The apply command runs after every probe with the account to run
-on (its id) as its last argument, and CLAUDE_SWITCH_FROM (the account before), CLAUDE_SWITCH_PRIMARY,
-CLAUDE_SWITCH_FALLBACK and CLAUDE_SWITCH_UNTIL (the primary's latest reset among its full windows, Unix seconds;
+on (its id) as its last argument, and CLAUDE_SWITCH_FROM (the account before), CLAUDE_SWITCH_PRIMARY (the
+first in the order), CLAUDE_SWITCH_FALLBACK (the second), CLAUDE_SWITCH_ORDER (all, space-separated) and CLAUDE_SWITCH_UNTIL (the primary's latest reset among its full windows, Unix seconds;
 empty when on the primary) in its environment: it must be idempotent (e.g. refresh short-lived marks, change a
 gateway's login order only when it differs). The decision, and whether the apply command succeeded, go into the
 output's "switch".
@@ -145,27 +150,51 @@ def hot(rec: dict, at: float) -> bool:
     return bool(rec.get("using_overage")) or peak(rec)[0] >= at
 
 
+def order_of(sw: dict) -> list[str]:
+    """The accounts the hive may run on, in order of preference: "order", or the older "primary" and "fallback"."""
+    order = sw.get("order") or [sw.get("primary"), sw.get("fallback")]
+    return [x for x in dict.fromkeys(order) if x]
+
+
+def limits(sw: dict) -> tuple[float, float]:
+    at = float(sw.get("at", 95))
+    return at, float(sw.get("back_under", at - 5))
+
+
 def decide(on: str, recs: dict, sw: dict) -> tuple[str, str | None]:
-    """The account the hive runs on after these readings, and why it moved (None when it stays)."""
-    P, F = sw["primary"], sw["fallback"]
-    at, back = float(sw.get("at", 95)), float(sw.get("back_under", float(sw.get("at", 95)) - 5))
-    p, f = recs.get(P) or {}, recs.get(F) or {}
-    pn, fn = p.get("name") or P, f.get("name") or F
-    room = fresh(f) and not hot(f, back)   # to move there; once there, it stays until `at`
-    if on != F:
-        if fresh(p) and hot(p, at) and room:
-            pct, win, _ = peak(p)
-            return F, (f"{pn} is on extra usage" if p.get("using_overage") and pct < at
-                       else f"{pn} at {pct:.0f}% of its {win} limit")
-        if refused(p) and room:
-            return F, f"{pn}'s login is refused"
-        return P, None
-    if fresh(p) and not hot(p, back):
-        return P, f"{pn} is under {back:.0f}% again"
-    if (refused(f) or (fresh(f) and hot(f, at))) and not refused(p):
-        return P, f"{fn} is near its limit too ({peak(f)[0]:.0f}% of its {peak(f)[1]} limit)" if fresh(f) \
-            else f"{fn}'s login is refused"
-    return F, None
+    """The account the hive runs on after these readings, and why it moved (None when it stays). The accounts are
+    tried in `order_of(sw)`: an earlier one that has room again (under `back_under`) takes the hive back; the one
+    it is on keeps it until it reaches `at` (or is past a limit, on extra usage or refused); then the next one with
+    room (under `back_under`: a move costs minutes, not worth an account's last few percent) takes it. With none,
+    it goes back to the first whose login works (nothing left to move to; with "pause", plan() pauses instead)."""
+    order = order_of(sw)
+    at, back = limits(sw)
+    rec = lambda k: recs.get(k) or {}
+    name = lambda k: rec(k).get("name") or k
+    room = lambda k: fresh(rec(k)) and not hot(rec(k), back)
+    full = lambda k: refused(rec(k)) or (fresh(rec(k)) and hot(rec(k), at))
+    i = order.index(on) if on in order else 0
+    on = order[i]
+    for k in order[:i]:
+        if room(k):
+            return k, f"{name(k)} is under {back:.0f}% again"
+    if not full(on):
+        return on, None
+    r = rec(on)
+    if refused(r):
+        why = f"{name(on)}'s login is refused"
+    else:
+        pct, win, _ = peak(r)
+        why = (f"{name(on)} is on extra usage" if r.get("using_overage") and pct < at
+               else f"{name(on)} at {pct:.0f}% of its {win} limit")
+    for k in order[i + 1:]:
+        if room(k):
+            return k, why
+    for k in order[:i]:
+        if not refused(rec(k)):
+            return k, (f"{name(on)} is near its limit too ({peak(r)[0]:.0f}% of its {peak(r)[1]} limit)"
+                       if not refused(r) else f"{name(on)}'s login is refused")
+    return on, None
 
 
 def room_at(rec: dict, back: float) -> float | None:
@@ -181,10 +210,11 @@ def room_at(rec: dict, back: float) -> float | None:
 def plan(conf: dict, recs: dict, before: dict, now: float) -> dict:
     """Where the hive runs after these readings: the "switch" record, before the apply command runs."""
     sw = conf["switch"]
-    P, F = sw["primary"], sw["fallback"]
-    at, back = float(sw.get("at", 95)), float(sw.get("back_under", float(sw.get("at", 95)) - 5))
+    order = order_of(sw)
+    P = order[0]
+    at, back = limits(sw)
     old = before if isinstance(before, dict) else {}
-    on_before = old.get("on") if old.get("on") in (P, F) else P
+    on_before = old.get("on") if old.get("on") in order else P
     on, why = decide(on_before, recs, sw)
     paused, pause_why = bool(old.get("paused")), old.get("pause_reason")
     if sw.get("pause"):
@@ -194,23 +224,25 @@ def plan(conf: dict, recs: dict, before: dict, now: float) -> dict:
             paused, pause_why = False, f"{r.get('name') or on} has room again ({pct:.0f}% of its {win} limit)"
         elif not paused and (refused(r) or (fresh(r) and hot(r, at))):
             paused = True
-            pause_why = "both Claude accounts are at their limits: " + "; ".join(
+            pause_why = ("both Claude accounts are at their limits" if len(order) == 2 else
+                         f"all {len(order)} Claude accounts are at their limits" if len(order) > 2 else
+                         "the Claude account is at its limit") + ": " + "; ".join(
                 (f"{a.get('name') or k}'s login is refused" if refused(a) else
                  f"{a.get('name') or k} at {peak(a)[0]:.0f}% of its {peak(a)[1]} limit"
                  + (" (extra usage)" if a.get("using_overage") else ""))
-                for k, a in ((P, recs.get(P) or {}), (F, recs.get(F) or {})))
+                for k, a in ((k, recs.get(k) or {}) for k in order))
         if paused:   # it stays where it was while paused; a move costs minutes, and decide picks again at the resume
             on, why = on_before, None
     p = recs.get(P) or {}
     full = [w.get("resets_at") for w in (p.get("windows") or {}).values()
-            if w.get("resets_at") and (w.get("status") == "rejected"
-                                      or w["utilization"] * 100 >= float(sw.get("back_under", float(sw.get("at", 95)) - 5)))]
-    until = max(full) if on == F and full else None
-    rec = {"on": on, "primary": P, "fallback": F, "at": sw.get("at", 95), "from": on_before,
+            if w.get("resets_at") and (w.get("status") == "rejected" or w["utilization"] * 100 >= back)]
+    until = max(full) if on != P and full else None
+    rec = {"on": on, "primary": P, "fallback": order[1] if len(order) > 1 else None, "order": order,
+           "at": sw.get("at", 95), "from": on_before,
            "since": now if on != on_before else old.get("since", now),
            "reason": why if on != on_before else old.get("reason"), "until": until}
     if sw.get("pause"):
-        rooms = [t for t in (room_at(recs.get(k) or {}, back) for k in (P, F)) if t is not None]
+        rooms = [t for t in (room_at(recs.get(k) or {}, back) for k in order) if t is not None]
         rec.update(paused=paused, paused_since=(old.get("paused_since") or now) if paused else None,
                    pause_reason=pause_why if paused or old.get("paused") else None,
                    resume_at=(min(rooms) or None) if paused and rooms else None)
@@ -245,7 +277,7 @@ def apply(conf: dict, rec: dict) -> dict:
             if sw.get("apply"):
                 ok, detail = run([*sw["apply"], on], {
                     "CLAUDE_SWITCH_FROM": on_before, "CLAUDE_SWITCH_PRIMARY": rec["primary"],
-                    "CLAUDE_SWITCH_FALLBACK": rec["fallback"],
+                    "CLAUDE_SWITCH_FALLBACK": rec["fallback"] or "", "CLAUDE_SWITCH_ORDER": " ".join(rec["order"]),
                     "CLAUDE_SWITCH_UNTIL": str(int(rec["until"])) if rec["until"] else ""},
                     float(sw.get("apply_timeout", 1500)))
             if sw.get("pause"):   # after the move: the hive resumes on the account it should run on
@@ -287,11 +319,15 @@ def main() -> None:
     for acc in conf.get("accounts", []):
         rec = {"id": acc["id"], "name": acc.get("name") or acc["id"], "used_by": acc.get("used_by") or [],
                "checked_at": time.time()}
-        try:
-            token = Path(acc["token_file"]).read_text().strip()
-        except OSError as e:
-            token = ""
-            rec["error"] = f"can't read its token file: {e.strerror or e}"
+        rec["provider"] = acc.get("provider") or "anthropic"
+        token = ""
+        if rec["provider"] != "anthropic":
+            rec["error"] = f"no usage reading for {rec['provider']} accounts"
+        else:
+            try:
+                token = Path(acc["token_file"]).read_text().strip()
+            except OSError as e:
+                rec["error"] = f"can't read its token file: {e.strerror or e}"
         if token:
             rec.update(probe(a.claude, token))
         del token
