@@ -493,10 +493,15 @@ else
   # device nodes, driver libraries and nvidia-smi. With no spec on the host, it launches without one.
   GPU=(); GPUSEL=${HIVE_TASK_GPU:-$(tr -d '[:space:]' < "$HIVE_DEPLOY_DIR/gpu" 2>/dev/null)}
   if [ -n "$GPUSEL" ] && [ "$GPUSEL" != off ]; then
-    if grep -qsE 'kind"?: *"?nvidia\.com/gpu' /etc/cdi/*.yaml /etc/cdi/*.json /var/run/cdi/*.yaml /var/run/cdi/*.json; then
-      GPU=(--device "nvidia.com/gpu=$GPUSEL")
-    else
+    if ! grep -qsE 'kind"?: *"?nvidia\.com/gpu' /etc/cdi/*.yaml /etc/cdi/*.json /var/run/cdi/*.yaml /var/run/cdi/*.json; then
       echo "warning: the hive asks for the GPU ($GPUSEL) but the host has no NVIDIA CDI spec in /etc/cdi or /var/run/cdi (nvidia-ctk cdi generate): launching without it" >&2
+    elif command -v nvidia-smi >/dev/null && ! GPUERR=$(timeout 20 nvidia-smi -L 2>&1); then
+      # A broken driver (e.g. unattended-upgrades put new userspace over the loaded kernel module: "Driver/library
+      # version mismatch", nvidia-persistenced stopped) makes crun refuse the container, and every attempt dies at
+      # launch with no output. Launch without the GPU instead and say why; a reboot brings it back.
+      echo "warning: the hive asks for the GPU ($GPUSEL) but the host's NVIDIA driver doesn't work (nvidia-smi: $(echo "$GPUERR" | head -1)): launching without it until it is fixed (usually a reboot)" >&2
+    else
+      GPU=(--device "nvidia.com/gpu=$GPUSEL")
     fi
   fi
   CAPC=(); [ "$ROLE" = reviewer ] && CAPC=(--timeout 5400)

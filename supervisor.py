@@ -339,6 +339,10 @@ END_SIGNS = (   # (signs in the output's tail, why it ended, for the record), fi
      "it lost its connection to the model provider or the host"),
 )
 REVIEW_CAP_S = 90 * 60   # launch-task.sh: timeout 90m on a reviewer
+# Podman refusing the task's container: the agent never starts, its output is empty and the error is only in the
+# .err file. Matched there, and only on a short attempt (an agent's own output may run nested Podman).
+START_SIGNS = ("oci runtime", "crun:", "runc:", "error: preparing container", "error: creating container",
+               "error: unable to start container")
 
 
 def end_reason(task: str, prefix: str, n: int) -> str:
@@ -352,11 +356,14 @@ def end_reason(task: str, prefix: str, n: int) -> str:
         ran = int(out.stat().st_mtime - started)
         tail = out.read_bytes()[-6000:].decode("utf-8", "replace").lower()
         err = Path(str(out.with_suffix("")) + ".err")
-        if err.exists():
-            tail += err.read_bytes()[-2000:].decode("utf-8", "replace").lower()
+        errtail = err.read_bytes()[-2000:].decode("utf-8", "replace").lower() if err.exists() else ""
+        tail += errtail
     except (OSError, ValueError, TypeError, KeyError):
         return "its output can't be read"
-    if any(sign in tail for sign in CAPACITY_SIGNS):
+    if ran < 180 and any(sign in errtail for sign in START_SIGNS):
+        gpu = " (the host's NVIDIA GPU setup: a driver update needing a reboot?)" if "nvidia" in errtail else ""
+        why = f"its container failed to start{gpu}: Podman/crun refused it (host log: {err})"
+    elif any(sign in tail for sign in CAPACITY_SIGNS):
         why = "it hit a usage or quota limit"
     elif prefix == "review" and ran >= REVIEW_CAP_S - 120:
         why = "it reached the 90-minute review limit"
