@@ -2,17 +2,22 @@
 """Read headless Claude Code's output (`claude -p --output-format stream-json --verbose`, or plain `json`) and
 print the answer's text, the JSON "result". Raw output that isn't JSON (an older call, a crash) is printed as is.
 
-    claude-result.py RAW [--model-file FILE]
+    claude-result.py RAW [--model-file FILE] [--cost-file FILE]
 
 --model-file: write the model that wrote the answer there, e.g. "claude-opus-5-5": the `message.model` of the last
 top-level assistant message in the stream (a subagent's messages carry a parent_tool_use_id and are skipped), so a
 turn that moved to a fallback model names the one that answered. Nothing is written when the stream doesn't say
 (plain json output, or no assistant message): a reply is never labelled with a model it may not have come from.
 
+--cost-file: write the call's cost there as JSON, for the record's ext.cost (hive_cost.py): {"tokens": input + output
++ cache creation + cache reads of every model the call used, "usd_micros": Claude Code's own total_cost_usd} from the
+stream's result. Nothing is written when there is no result.
+
 Exit 3 when the call ended in an API error that belongs to the account (a usage or spend limit, HTTP 401/402/429),
 so claude-failover.sh can move to the next account; otherwise 0.
 """
 import json
+import os
 import re
 import sys
 
@@ -42,13 +47,19 @@ def parse(raw: str) -> tuple[dict | None, str | None]:
     return result, model
 
 
+def take(args: list, flag: str) -> str | None:
+    if flag not in args:
+        return None
+    i = args.index(flag)
+    value = args[i + 1]
+    del args[i:i + 2]
+    return value
+
+
 def main() -> int:
     args = sys.argv[1:]
-    model_file = None
-    if "--model-file" in args:
-        i = args.index("--model-file")
-        model_file = args[i + 1]
-        del args[i:i + 2]
+    model_file = take(args, "--model-file")
+    cost_file = take(args, "--cost-file")
     raw = open(args[0], encoding="utf-8", errors="replace").read()
     r, model = parse(raw)
     if r is None:
@@ -56,6 +67,14 @@ def main() -> int:
         return 0
     text = r.get("result") or ""
     sys.stdout.write(text + ("\n" if text and not text.endswith("\n") else ""))
+    if cost_file:
+        try:   # never the reply's failure
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "task-tools"))
+            from hive_cost import result_cost
+            with open(cost_file, "w", encoding="utf-8") as f:
+                f.write(json.dumps(result_cost(r)) + "\n")
+        except Exception:
+            pass
     if model_file and model and not r.get("is_error"):
         with open(model_file, "w", encoding="utf-8") as f:
             f.write(model + "\n")

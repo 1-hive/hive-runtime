@@ -7,7 +7,7 @@ in 1-hive, `cos`, inside its own container. Reads: board, inbox, state, task, go
 and `floor`: what each agent's process is doing now, from the Floor (hive-bridge floor.py, at
 HIVE_FLOOR_URL, default http://127.0.0.1:8476, open from loopback), which holds the agents' beacons:
 not the record, so not authoritative, but the only place a stopped or failing agent shows. Writes: `emit`, which mints the pins it refers to from committed, pushed workspace or code
-paths. Everything else (writing goal and order files, git) the chief of staff does with
+paths; and `note`, a task.noted (record A8) to a working task's owner. Everything else (writing goal and order files, git) the chief of staff does with
 its ordinary tools.
 
     hive-mcp.py      (stdio; configured in the chief of staff's --mcp-config)
@@ -141,6 +141,57 @@ def emit(event_type: str, data: dict, task_id: str = "", goal_id: str = "", refs
                 return f"pin for {r}: {out}"
             args += ["--ref", f"{r['rel']}={pin}"]
         return run(*args)
+
+
+NOTE_MAX = 4000
+
+
+def note_outcome(rc: int, out: str, err: str) -> str:
+    """What `hive emit task.noted` did, in one line; a record without amendment A8 said plainly."""
+    if rc == 0:
+        try:
+            e = json.loads(out)
+            return f"ok: task.noted on {e.get('task')} at position {e.get('position')}; its owner gets it in its next turn"
+        except ValueError:
+            return out.strip()
+    try:
+        r = json.loads(out)
+    except ValueError:
+        return f"failed (exit {rc}): {(err or out).strip()[-2000:]}"
+    if r.get("code") == "UNKNOWN_EVENT_TYPE":
+        return ("refused: this hive's record doesn't take notes yet (task.noted is record amendment A8, not in its "
+                f"policy: {r.get('reason')}). Nothing was sent. Tell the operators the A8 policy needs applying, and "
+                "don't cancel and re-file the task to deliver the message.")
+    return f"refused: {r.get('code')}: {r.get('reason')}"
+
+
+@mcp.tool()
+def note(task_id: str, message: str, context_path: str = "", cause_event: str = "", cause_external: str = "") -> str:
+    """Tell a task's owner something while it works, without changing the task: a `task.noted` event (record
+    amendment A8; the task must be assigned, in progress, blocked or in review). The owner gets the message in its
+    next turn, as a note from you: a long-lived bot through its sidecar, a 1-hive worker inside its running session.
+    Up to 4000 characters; a longer text goes in a workspace file (committed and pushed), `context_path`, pinned
+    beside the note, with the message saying what it is. Use it instead of cancelling and re-filing a task to deliver
+    a message. `cause_event` / `cause_external` as for `emit` (e.g. the operator's message that asked for it)."""
+    m = (message or "").strip()
+    if not m:
+        return "refused here: the note's message is empty"
+    if len(m) > NOTE_MAX:
+        return f"refused here: the message is {len(m)} characters; a note holds at most {NOTE_MAX}"
+    args = ["hive", "emit", "task.noted", "--task", task_id, "--data", json.dumps({"message": m})]
+    if cause_event:
+        args += ["--cause-event", cause_event]
+    if cause_external:
+        args += ["--cause-external", cause_external]
+    with tempfile.TemporaryDirectory() as tmp:
+        if context_path:
+            pin = os.path.join(tmp, "context.pin")
+            out = run("hive-pin", "mint", "workspace", context_path, "--output", pin)
+            if out.startswith("refused or failed"):
+                return f"pin for {context_path}: {out}"
+            args += ["--ref", f"context={pin}"]
+        r = subprocess.run(args, capture_output=True, text=True, env=os.environ)
+    return note_outcome(r.returncode, r.stdout or "", r.stderr or "")
 
 
 if __name__ == "__main__":

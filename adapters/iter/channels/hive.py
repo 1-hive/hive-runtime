@@ -296,17 +296,35 @@ class Hive:
             return None
         return next((e["event_id"] for e in reversed(evs) if e["type"] in types), None)
 
-    def emit(self, etype, task, data=None, refs=(), cause=None, model=None):
+    def emit(self, etype, task, data=None, refs=(), cause=None, model=None, cost=None):
+        """cost: the record's ext.cost (Part II: tokens, wall_clock_seconds, usd_micros, since this actor's previous
+        cost report on the task). A record that refuses it gets the event without it: cost never fails a post."""
         args = ["emit", etype, "--task", task]
         if cause:
             args += ["--cause-event", cause]
         if model and self.takes_model_flag():
             args += ["--model", model]   # record A7: the model that wrote it (hive-record 1.5.1's hive emit)
+        tail = []
+        for rel, pin in refs:
+            tail += ["--ref", f"{rel}={pin}"]
+        cost = clean_cost(cost)
+        if cost:
+            with_cost = {**(data or {}), "ext": {**((data or {}).get("ext") or {}), "cost": cost}}
+            try:
+                out = self.hive(*args, "--data", json.dumps(with_cost), *tail)
+            except Failed as e:
+                if "SCHEMA_INVALID" not in str(e) or "ext" not in str(e):
+                    raise
+                log(f"the record refused ext.cost on {etype} {task}: {str(e)[-200:]}; posting without it")
+                out = None
+            if out is not None:
+                try:
+                    return json.loads(out)
+                except ValueError:
+                    raise Failed(out.strip()[-400:])
         if data is not None:
             args += ["--data", json.dumps(data)]
-        for rel, pin in refs:
-            args += ["--ref", f"{rel}={pin}"]
-        out = self.hive(*args)
+        out = self.hive(*args, *tail)
         try:
             return json.loads(out)
         except ValueError:
@@ -706,11 +724,23 @@ def openclaw_model(db, at, window=1800):
     return None
 
 
+def clean_cost(cost):
+    """The record's ext.cost from what a caller gives: only its three non-negative integer fields; None when empty."""
+    if not isinstance(cost, dict):
+        return None
+    out = {k: int(v) for k, v in cost.items()
+           if k in ("usd_micros", "tokens", "wall_clock_seconds") and isinstance(v, (int, float)) and not isinstance(v, bool)
+           and v >= 0}
+    return out or None
+
+
 def do(h, req):
-    """One queued action. Returns the line the agent sees."""
+    """One queued action. Returns the line the agent sees. req["cost"], when given (the reviewer runner's measure of
+    its review command), goes on the record as the event's ext.cost."""
     st = h.state()
     action, text = req["action"], (req.get("text") or "").strip()
     model, text = action_model(h, req, text)
+    cost = req.get("cost")
     if action == "propose":
         return propose(h, st, text, (req.get("extra") or "").strip())
     t = find_task(h, st, req.get("task", ""))
@@ -729,7 +759,7 @@ def do(h, req):
     if action in ("progress", "checkpoint"):
         if not text:
             raise Failed("a report needs text")
-        e = h.emit("task.reported", tid, {"kind": action}, [("report", h.report(t, action, text))], model=model)
+        e = h.emit("task.reported", tid, {"kind": action}, [("report", h.report(t, action, text))], model=model, cost=cost)
         return f"{action} report on {tid} at position {e['position']}"
     if action == "block":
         needs = req.get("extra") or "decision"
@@ -762,7 +792,7 @@ def do(h, req):
             refs += [("code", h.pin(r, head, name="code")), ("base", h.pin(r, base[r], name="base"))]
         e = h.emit("task.result_posted", tid, None, [("result", h.report(t, "result", text))] + refs,
                    cause=h.last_event(tid, "review.recorded", "task.answered", "task.assigned", "task.reassigned"),
-                   model=model)
+                   model=model, cost=cost)
         _mark(tid, "result_at")
         return f"result posted on {tid} at position {e['position']}; a reviewer will look at it"
     if action == "review":
@@ -772,7 +802,8 @@ def do(h, req):
         if t.get("assigned_reviewer") != h.actor or not t.get("current_result"):
             raise Failed(f"you aren't the assigned reviewer of {tid}'s current result")
         e = h.emit("review.recorded", tid, {"verdict": verdict, "result_event": t["current_result"]["event_id"]},
-                   [("review", h.report(t, "review", text or verdict))], cause=t["current_result"]["event_id"], model=model)
+                   [("review", h.report(t, "review", text or verdict))], cause=t["current_result"]["event_id"], model=model,
+                   cost=cost)
         return f"review of {tid}: {verdict}, at position {e['position']}"
     raise Failed(f"unknown action {action}")
 
@@ -840,11 +871,54 @@ def poll(h):
                  f"Report what you're doing with hive_task(action='progress', task='{e['task']}', text='...', extra=''), "
                  f"or block with a question if you're stuck.")
     seen["_nudges"] = max([e["position"] for e in evs], default=nudged_after or 0)
+    deliver_notes(h, st, seen, first)
     _save(SEEN, seen)
     if first:
         mine = [t["id"] for t in st["tasks"].values()
                 if t.get("owner") == h.actor and t["status"] in ("assigned", "in_progress", "blocked")]
         tell(f"hive channel connected as {h.actor}." + (f" Open tasks: {', '.join(mine)}." if mine else ""))
+
+
+NOTE_FROM = {"chief_of_staff": "the chief of staff", "operator": "the operator", "coordinator": "the coordinator"}
+
+
+def note_message(e, h=None):
+    """A task.noted event (record A8) as the agent's message: who wrote it, their words, and the longer text they
+    pinned beside it (a `context` ref), if any."""
+    a = e.get("actor") or {}
+    who = NOTE_FROM.get(a.get("class"), a.get("class") or "someone")
+    msg = ((e.get("data") or {}).get("message") or "").strip()
+    for r in e.get("refs") or []:
+        if r.get("rel") == "context" and h is not None:
+            try:
+                msg += "\n\nAttached to the note:\n" + h.read_pin(r.get("pin"))
+            except Exception as ex:   # the note itself still goes
+                msg += f"\n\n(A document attached to the note couldn't be read: {ex})"
+    return (f"Note on {e.get('task')} from {who} ({a.get('id', '?')}):\n{msg}\n\n"
+            "This is a message for you as the task's owner, not a new task: keep working on the task with it in mind, "
+            f"and say what you did about it in your next report (hive_task(action='progress', task='{e.get('task')}', "
+            "text='...', extra='')).")
+
+
+def deliver_notes(h, st, seen, first):
+    """Notes to this agent's tasks from the chief of staff, an operator or a coordinator (task.noted, record A8), each
+    delivered once, as a message, like a nudge. The first poll after the channel's state was lost only sets where to start, as for
+    nudges; a channel that kept its state but has no notes cursor yet (it ran before A8) starts from the beginning,
+    where there is nothing older than A8. A record without A8 has no such events: nothing to deliver."""
+    after = seen.get("_notes")
+    if after is None and not first:
+        after = 0
+    try:
+        out = h.hive("events", "--after", str(after or 0), "--type", "task.noted")
+    except Failed as e:
+        log(f"notes: {e}")
+        return
+    evs = [json.loads(x) for x in out.splitlines() if x.strip()]
+    for e in evs:
+        t = st["tasks"].get(e.get("task")) or {}
+        if after is not None and t.get("owner") == h.actor and e.get("type") == "task.noted":
+            tell(note_message(e, h))
+    seen["_notes"] = max([e["position"] for e in evs], default=after or 0)
 
 
 CODE_SUFFIXES = (".py", ".metta", ".sh", ".js", ".ts")   # untracked files that count as code

@@ -18,6 +18,8 @@
 # one line, "<until, Unix seconds> <token file name> <token file name> ...", puts those token files first, in that
 # order, and the others after them, until then (a deployment's account switch writes it, and rewrites it while it
 # holds; when it stops, the files' own order is back by itself). Limited marks still come on top of it.
+# With CLAUDE_FAILOVER_COST_FILE set, it writes the answering call's cost there, {"tokens": ..., "usd_micros": ...}
+# (claude-result.py --cost-file; the reviewer runner puts it on the record as the review's ext.cost).
 # `claude-failover.sh --pick` prints the token file to use now (for an interactive session started elsewhere).
 set -uo pipefail
 STATE=${CLAUDE_FAILOVER_STATE:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
@@ -45,6 +47,7 @@ limited() { local m; m=$(mark "$1"); [ -s "$m" ] && [ "$(cat "$m" 2>/dev/null ||
 # belongs to the account. CLAUDE_FAILOVER_MODEL_FILE, when set, receives the model that wrote the answer.
 RESULT="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/claude-result.py"
 MODEL_ARGS=(); [ -n "${CLAUDE_FAILOVER_MODEL_FILE:-}" ] && MODEL_ARGS=(--model-file "$CLAUDE_FAILOVER_MODEL_FILE")
+[ -n "${CLAUDE_FAILOVER_COST_FILE:-}" ] && MODEL_ARGS+=(--cost-file "$CLAUDE_FAILOVER_COST_FILE")
 order=()
 for f in "${TOKENS[@]}"; do limited "$f" || order+=("$f"); done
 for f in "${TOKENS[@]}"; do limited "$f" && order+=("$f"); done   # marked ones last, in case all are

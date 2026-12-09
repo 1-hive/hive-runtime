@@ -22,7 +22,7 @@ All through `hive-task` (each prints `OK:` or `FAILED:`; in sidecar mode it wait
 
 Rules:
 - Never post a result for work you didn't push. `result` is refused until the code is on the remote.
-- Never push to `main` (or `master`), even where you could: push your branch and open a pull request; a human merges it after the review.
+- Never push to `main` (or `master`), even where you could: push your branch and open a pull request; it is merged after its review passes, never by you.
 - Stay inside the order's scope; anything beyond it is a new task for the chief of staff.
 - A choice the order leaves open (which approach, which test first, a parameter, one implementation or another) is yours, not a question: decide it by the order's criteria, try both when that's cheap, say what you chose and why in your progress report and result, and keep going.
 - Don't fix a result you're reviewing, and don't coordinate with its author.
@@ -31,4 +31,4 @@ Rules:
 
 ## What the messages look like
 
-`New task <id> for you: <title>` with the order; `Your question on <id> was answered: …`; `Review of your result on <id>: failed …`; `Review <id>: its result by <author> …`; `Nudge on <id> from the supervisor: …` (reply with a progress report).
+`New task <id> for you: <title>` with the order; `Your question on <id> was answered: …`; `Review of your result on <id>: failed …`; `Review <id>: its result by <author> …`; `Nudge on <id> from the supervisor: …` (reply with a progress report); `Note on <id> from the chief of staff (cos): …` or `… from the operator …`, a message about your task, not a new one (keep working with it in mind, and say in your next progress report what you did about it).

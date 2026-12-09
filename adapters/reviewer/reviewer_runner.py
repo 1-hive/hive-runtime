@@ -23,6 +23,13 @@ the review report, committed to the workspace and recorded as review.recorded, c
 A run that gives no verdict is retried later; nothing is recorded for it. So is a run whose verdict comes with
 almost nothing before it (under MIN_REVIEW characters): a verdict without its findings and checks isn't a review.
 
+Cost (record Part II's ext.cost on review.recorded, an estimate from the harness's own count): the command's
+wall-clock time, and its tokens (and dollars, where Claude Code gave them) from HIVE_REVIEW_COST_FILE (the same file as
+CLAUDE_FAILOVER_COST_FILE, which claude-failover.sh fills), else a "[[cost: {json}]]" line among the output's first
+lines (taken off the report; for a command under another user, as the model line), else Codex's own count (its
+session's rollout file, or the "tokens used" it prints). Runs that recorded nothing (no verdict, a thin review, a
+timeout) are added to the next review of the same task, so each review's cost is everything since the previous one.
+
 With "beacon": {"url": ...} in the config (adapters/iter/README.md, Beacons), it posts a signed beacon of
 kind "reviewer" every 30 s: "reviewing" (the task and since when) while a review command runs, and
 "problem" after a run that timed out, couldn't start, gave no verdict or a verdict without a review (the output's last error line, else its last line,
@@ -40,6 +47,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CHANNEL = HERE.parent / "iter" / "channels" / "hive.py"
+sys.path.insert(0, str(HERE.parent.parent / "task-tools"))
+import hive_cost  # noqa: E402
 VERDICT = re.compile(r"^\s*VERDICT:\s*(passed|failed|needs_information)\s*$", re.I | re.M)
 MODEL_LINE = re.compile(r"^\s*\[\[model:\s*([^\]\s]+)\s*\]\]\s*$")   # record A7, as cos.sh chat
 # A model account out of usage, spend or credit (Claude Code, Codex, the API); as supervisor.py's CAPACITY_SIGNS
@@ -72,6 +81,28 @@ def limit_line(out: str) -> str | None:
         if any(sign in line.lower() for sign in LIMIT_SIGNS):
             return line
     return None
+
+
+def unreported(run_dir: Path, task: str, add: dict | None = None, clear: bool = False) -> dict | None:
+    """The cost of this reviewer's runs on `task` not yet on the record (kept in cost-pending.json): with `add`, add
+    to it; with `clear`, forget it (it went on the record). Returns what is pending."""
+    f = run_dir / "cost-pending.json"
+    try:
+        pend = json.loads(f.read_text())
+    except (OSError, ValueError):
+        pend = {}
+    cur = hive_cost.add(pend.get(task), add) if add else pend.get(task)
+    if clear:
+        pend.pop(task, None)
+    elif cur:
+        pend[task] = cur
+    try:
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_text(json.dumps(pend))
+        os.replace(tmp, f)
+    except OSError:
+        pass
+    return cur
 
 
 def load_channel():
@@ -121,17 +152,22 @@ def kickoff(h, t):
         evs = json.loads(h.hive("task", t["id"])).get("events") or []
     except (ValueError, KeyError):
         pass
-    # the worker's questions and their answers: an answer can change the order (a criterion relaxed, a scope cut)
+    # the worker's questions and their answers, and the notes it was sent (record A8): an answer or a note can change
+    # the order (a criterion relaxed, a scope cut)
     qa = []
     for e in evs:
+        if e.get("type") == "task.noted":
+            qa += ["", f"### Note to the worker ({(e.get('actor') or {}).get('id', '')}), {str(e.get('recorded_at', ''))[:16]}",
+                   ((e.get("data") or {}).get("message") or "").strip()]
+            qa += [h.read_pin(r.get("pin")) for r in e.get("refs") or [] if r.get("rel") == "context"]
         for r in e.get("refs") or []:
             if (e.get("type"), r.get("rel")) in (("task.blocked", "question"), ("task.answered", "answer")):
                 who = "Question (worker)" if r["rel"] == "question" else "Answer (" + (e.get("actor") or {}).get("id", "") + ")"
                 qa += ["", f"### {who}, {str(e.get('recorded_at', ''))[:16]}", h.read_pin(r.get("pin"))]
     if qa:
-        lines += ["", "## Questions and answers during the task",
-                  "An answer from whoever assigned the task can change the order: where they differ, the latest answer "
-                  "holds. Judge against the order as the answers left it."] + qa
+        lines += ["", "## Questions, answers and notes during the task",
+                  "An answer or a note from whoever assigned the task can change the order: where they differ, the "
+                  "latest one holds. Judge against the order as they left it."] + qa
     try:
         res = next((e for e in reversed(evs) if e.get("event_id") == cr.get("event_id")), None)
         for r in (res or {}).get("refs") or []:
@@ -193,21 +229,33 @@ def main():
                 doing["reviewing"] = {"task": t["id"], "since": time.time()}
                 # Record A7: the command may write the model that wrote the review here (claude-failover.sh does,
                 # as CLAUDE_FAILOVER_MODEL_FILE); nothing written, no model.
-                mf = mod.RUN / "review-model"
+                mf, cf = mod.RUN / "review-model", mod.RUN / "review-cost"
                 mf.unlink(missing_ok=True)
-                env = {**os.environ, "CLAUDE_FAILOVER_MODEL_FILE": str(mf), "HIVE_REVIEW_MODEL_FILE": str(mf)}
+                cf.unlink(missing_ok=True)
+                env = {**os.environ, "CLAUDE_FAILOVER_MODEL_FILE": str(mf), "HIVE_REVIEW_MODEL_FILE": str(mf),
+                       "CLAUDE_FAILOVER_COST_FILE": str(cf), "HIVE_REVIEW_COST_FILE": str(cf)}
+                t0 = time.time()
                 try:
                     r = subprocess.run(cmd, cwd=h.ws["clone"], capture_output=True, text=True, timeout=timeout, env=env)
                     out = (r.stdout or "") + (("\n" + r.stderr) if r.returncode else "")
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as e:
                     mod.log(f"review of {t['id']} timed out after {timeout}s")
                     doing.update(reviewing=None, problem=f"the review of {t['id']} timed out after {timeout} s")
+                    so, se = (x.decode(errors="replace") if isinstance(x, bytes) else (x or "") for x in (e.stdout, e.stderr))
+                    unreported(mod.RUN, t["id"], hive_cost.run_cost(so, se, time.time() - t0, str(cf)))
                     continue
                 except OSError as e:
                     mod.log(f"review of {t['id']}: can't run {cmd[0]}: {e}")
                     doing.update(reviewing=None, problem=f"can't run the review command: {e}"[:200])
                     continue
                 doing["reviewing"] = None
+                try:
+                    pend = unreported(mod.RUN, t["id"], hive_cost.run_cost(r.stdout or "", r.stderr or "", time.time() - t0,
+                                                                           str(cf)))
+                except Exception as e:   # never the review's failure
+                    mod.log(f"review of {t['id']}: no cost: {type(e).__name__}: {e}")
+                    pend = None
+                out = hive_cost.strip_cost_line(out)
                 model = mf.read_text().strip()[:100] if mf.is_file() else ""
                 first, _, rest = out.partition("\n")
                 hm = MODEL_LINE.match(first)
@@ -233,7 +281,8 @@ def main():
                 verdict = m[-1].lower()
                 try:
                     mod.log("recorded: " + mod.do(h, {"action": "review", "task": t["id"], "text": out.strip(), "extra": verdict,
-                                                       "model": model or None}))
+                                                       "model": model or None, "cost": pend}))
+                    unreported(mod.RUN, t["id"], clear=True)
                 except mod.Failed as e:
                     mod.log(f"recording the review of {t['id']} failed: {e}")
         except Exception as e:   # keep running through record or network errors
