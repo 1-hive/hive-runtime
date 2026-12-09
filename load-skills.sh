@@ -5,7 +5,7 @@
 #
 # Installs the registered skills for <role> on <harness> into <folder>/.agents/skills (the Agent Skills location
 # Codex, Copilot and Cursor read), links <folder>/.claude/skills to it (Claude Code's), and points the folder's
-# WORKER-CONTRACT.md, review-wait.py and result-refs.sh at the hive-worker skill, so every kickoff, contract and
+# WORKER-CONTRACT.md, review-wait.py, result-refs.sh and hive-job at the hive-worker skill, so every kickoff, contract and
 # restart context that names them reads the registered version. Loading again on a restart installs the version
 # registered now and restores an installed copy that was edited (hive-skills SPEC §4).
 #
@@ -34,5 +34,8 @@ if [ -f "$SK/hive-worker/SKILL.md" ]; then
   ln -sfn .agents/skills/hive-worker/SKILL.md "$DIR/WORKER-CONTRACT.md"
   ln -sfn .agents/skills/hive-worker/scripts/review-wait.py "$DIR/review-wait.py"
   ln -sfn .agents/skills/hive-worker/scripts/result-refs.sh "$DIR/result-refs.sh"
+  # Task jobs (jobs.py): a registered skill from before them has no hive-job.
+  if [ -f "$SK/hive-worker/scripts/hive-job" ]; then ln -sfn .agents/skills/hive-worker/scripts/hive-job "$DIR/hive-job"
+  else rm -f "$DIR/hive-job"; fi
 fi
 echo "$OUT"

@@ -62,6 +62,7 @@ import urllib.request
 from pathlib import Path
 
 import hive_paths as hp
+import jobs
 
 ROOT = hp.WORK_DIR
 ROUTE = ROOT / ".route"
@@ -312,6 +313,28 @@ CAPACITY_SIGNS = ("out of credits", "session limit", "usage limit", "rate limit"
                   "credit balance is too low", "quota", "insufficient_quota", "overloaded")
 
 
+# A worker that hit a usage limit whose reset time its output gives (Claude Code: rate_limit_info.resetsAt) is restarted
+# once the limit has reset, not at once: on 1-hive g0-2-train (2026-12-08) three restarts in six minutes all hit the
+# same limit, the task was escalated as repeated_failure, and it then sat for 24 h after the limit had reset. Such a
+# restart doesn't count against MAX_ATTEMPTS: the attempt didn't fail, the account was out. A reset further away
+# than LIMIT_WAIT_MAX_S (a monthly cap) is left to the old ladder.
+LIMIT_RESET = re.compile(rb'"resetsAt"\s*:\s*(\d{10})')
+LIMIT_REASON = "the worker hit a usage limit; restarted after it reset"
+LIMIT_WAIT_MAX_S = float(os.environ.get("HIVE_LIMIT_WAIT_HOURS", "48") or 48) * 3600
+LIMIT_WAITING: dict[str, float] = {}   # task -> the reset it is waiting for (logged once)
+
+
+def limit_resets_at(task: str, n: int) -> float | None:
+    """When the usage limit that ended worker attempt n resets, from its output's tail; None if it doesn't say."""
+    try:
+        out = json.loads((ROUTE / task / f"worker.{n}.attempt.json").read_text()).get("output")
+        tail = Path(out).read_bytes()[-20000:]
+    except (OSError, ValueError, TypeError):
+        return None
+    found = [int(m) for m in LIMIT_RESET.findall(tail)]
+    return float(max(found)) if found else None
+
+
 MAX_REVIEW_LIMITS = 3   # reviewer ends on a usage limit, for one result, before the operator hears
 
 
@@ -543,7 +566,10 @@ def attempts_used(t: dict, hist: list[dict]) -> int:
         attempt -= 1 + sum(1 for e in hist if e["type"] == "task.restarted" and e["position"] < mark["position"])
         at = ts(mark["recorded_at"]) or 0
         cps = [c for c in cps if (ts(c.get("at")) or 0) > at]
-    return attempt - len(cps)
+    after = mark["position"] if mark else 0
+    limited = sum(1 for e in hist if e["type"] == "task.restarted" and e["position"] > after
+                  and str((e.get("data") or {}).get("reason", "")).startswith(LIMIT_REASON))
+    return attempt - len(cps) - limited
 
 
 def verdict_is_recent(t: dict, now: float, every: int) -> bool:
@@ -592,12 +618,12 @@ You are **{t['owner']}**, restarted by the supervisor on task **{task}** ("{t['t
 Your earlier work is intact: your branch and task folder `{{DIR}}` (clones, hive.env, contract) are as you left them.
 
 Read, in order:
-1. `{{DIR}}/WORKER-CONTRACT.md`, especially "Running mode" (never wait on background jobs).
+1. `{{DIR}}/WORKER-CONTRACT.md`, especially "Running mode" (never wait on background processes; long runs are task jobs).
 2. Your order: `{{DIR}}/workspace/{pin_path(t['order'])}`.
 3. Your latest reports, which say where you were:
 {chr(10).join(f"   - `{{DIR}}/workspace/{p}`" for p in dict.fromkeys(reports[-3:])) or "   - (none posted)"}
 
-Then: `source {{DIR}}/hive.env`, pull the workspace, post a checkpoint that says you were restarted, and finish the order. After posting your result, wait for its review in this session: `python3 {{DIR}}/review-wait.py {task}` (contract, "Lifecycle" 6). Stop anything left running from the previous attempt (containers, games) before starting new ones.
+Then: `source {{DIR}}/hive.env`, pull the workspace, post a checkpoint that says you were restarted, and finish the order. After posting your result, wait for its review in this session: `python3 {{DIR}}/review-wait.py {task}` (contract, "Lifecycle" 6). Stop anything left running from the previous attempt (containers, games) before starting new ones, except task jobs: `{{DIR}}/hive-job list` shows them, and one still running is yours to keep (contract, "Running mode").
 """
     if dry:
         log(f"DRY restart {task} ({cls}): {reason}")
@@ -688,6 +714,10 @@ def tick(dry: bool) -> None:
     for task in [k for k, at in QUEUED.items() if now - at > 2 * 86400]:   # long gone
         QUEUED.pop(task, None)
     check_budgets(state, now, dry)
+    try:   # task jobs (jobs.py): start what workers asked for, notice ends, stop those of closed tasks
+        jobs.sweep(state.get("tasks", {}), dry)
+    except Exception as e:
+        log(f"jobs: {e!r}")
     for t in state.get("tasks", {}).values():
         try:   # one task's failure is logged, never stops the others
             supervise(t, now, dry)
@@ -774,6 +804,20 @@ def supervise(t: dict, now: float, dry: bool) -> None:
             if cp:
                 restart(t, hist, f"the worker asked to be routed again ({cp['direction']}): {cp['reason']}",
                         "checkpoint", dry)
+                return
+        # A usage limit with a known reset: wait for it, then restart (not a failed attempt).
+        if not sent_back and failure_class(task, "worker", n) == "capacity":
+            reset = limit_resets_at(task, n)
+            if reset and reset > pid_start and reset - now <= LIMIT_WAIT_MAX_S:
+                if now < reset + 60:
+                    if LIMIT_WAITING.get(task) != reset:
+                        log(f"{task}: worker {n} hit a usage limit; restarting it after the reset at "
+                            f"{dt.datetime.fromtimestamp(reset, dt.timezone.utc):%Y-%m-%d %H:%M} UTC")
+                        LIMIT_WAITING[task] = reset
+                    return
+                LIMIT_WAITING.pop(task, None)
+                restart(t, hist, f"{LIMIT_REASON} at "
+                                 f"{dt.datetime.fromtimestamp(reset, dt.timezone.utc):%Y-%m-%d %H:%M} UTC", "interrupted", dry)
                 return
         # Checkpoints are not failed attempts.
         if used >= MAX_ATTEMPTS:

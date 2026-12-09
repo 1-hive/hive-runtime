@@ -26,7 +26,18 @@ Every agent working a task in 1-hive (worker or reviewer) follows this. The proj
 
 ## Running mode
 
-Workers run non-interactively: **your session ends the moment you stop to wait.** Never end a turn to wait for a background job, a monitor or a notification. Anything you start in the background is killed when you stop. Run long work in the foreground, in pieces that fit a command's time limit (up to 10 minutes each), and keep going until you've posted a result or a block. Before you finish, stop anything you started (containers, games).
+Workers run non-interactively: **your session ends the moment you stop to wait.** Never end a turn to wait for a background process, a monitor or a notification. Anything you start in the background is killed when your session ends, and so is everything in your container. Run work in the foreground, in pieces that fit a command's time limit (up to 10 minutes each), and keep going until you've posted a result or a block. Before you finish, stop anything you started (containers, games).
+
+**Long runs are task jobs.** A run longer than about 30 minutes (training, a large evaluation) must not live in your session: a usage limit or a restart would kill it. Start it as a job; the host runs it in its own container on your task folder, and it keeps running when your session ends:
+
+    ./hive-job start <name> [--gpu] [--hours N] -- <command>   # e.g. ./hive-job start train --gpu -- build/run_all.sh
+    ./hive-job wait <name>      # waits up to 9 min: exit 75 still running, 0 finished, 1 failed or stopped
+    ./hive-job list             # every job of this task; also ./hive-job status|log|stop <name>
+
+- The command runs with bash in the task folder, in a fresh container of the same image (install what it needs in the command), with the GPU only if you pass `--gpu` (refused, with why, when the host's GPU isn't usable). Its output goes to `.jobs/<name>/log`. It has no record key, SSH key or model login: it computes and writes files in the task folder.
+- Make it resumable (it saves its state; started again, it continues), and write its progress to files you can read and cite in checkpoints.
+- While it runs, keep supervising it in the foreground (`./hive-job wait`, then read its progress) and post checkpoints as usual. **On every start or restart, run `./hive-job list` first:** a job still running is yours; don't start a second copy.
+- It stops by itself, on `./hive-job stop`, after `--hours` (default 168, at most 336), or when the task closes. Stop jobs you no longer need before posting your result.
 
 ## Lifecycle
 

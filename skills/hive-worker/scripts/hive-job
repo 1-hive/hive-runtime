@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Task jobs: long runs that outlive your session (worker contract, "Running mode").
+
+    ./hive-job start <name> [--gpu] [--hours N] -- <command ...>
+    ./hive-job wait <name> [--minutes M]     until it ends, at most M minutes (default 9)
+    ./hive-job list                          every job of this task, with its state
+    ./hive-job status <name>                 its state.json and the end of its log
+    ./hive-job log <name> [-n LINES]
+    ./hive-job stop <name>
+
+The host (its supervisor, every minute) starts the job in its own container on this task folder, with the GPU when
+asked, for at most --hours (default 168). It keeps running when your session ends (a usage limit, a restart): the
+next attempt finds it with `./hive-job list`. The command runs with bash in the task folder; its output goes to
+.jobs/<name>/log. It gets no record key, SSH key or model login: it computes and writes files. Make it resumable.
+
+Exit status: 0 running (start) or finished with code 0 (wait, status); 1 refused, failed or ended with an error;
+75 not picked up yet (start) or still running (wait); 2 usage.
+"""
+import argparse, json, os, secrets, sys, time
+from pathlib import Path
+
+DIR = Path(__file__).resolve().parent
+while DIR != DIR.parent and not (DIR / "KICKOFF.md").exists():   # the task folder, from the link or the skill
+    DIR = DIR.parent
+if not (DIR / "KICKOFF.md").exists():
+    DIR = Path.cwd()
+JOBS = DIR / ".jobs"
+ENDED = ("exited", "stopped", "timed_out", "lost", "refused", "failed_to_start")
+
+
+def state(name):
+    try:
+        return json.loads((JOBS / name / "state.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def request(name):
+    try:
+        return json.loads((JOBS / name / "request.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def tail(name, n):
+    try:
+        return "\n".join((JOBS / name / "log").read_text(errors="replace").splitlines()[-n:])
+    except OSError:
+        return "(no log yet)"
+
+
+def line(name):
+    s, r = state(name), request(name)
+    if r.get("id") and s.get("id") != r.get("id"):
+        return f"{name}: requested (run {r['id']}), not picked up yet"
+    bits = [f"{name}: {s.get('state', '?')}"]
+    if s.get("gpu"):
+        bits.append(f"GPU {s['gpu']}")
+    if s.get("started_at"):
+        bits.append(f"started {s['started_at']}")
+    if s.get("ended_at"):
+        bits.append(f"ended {s['ended_at']}")
+    if s.get("exit_code") is not None:
+        bits.append(f"exit {s['exit_code']}")
+    if s.get("reason"):
+        bits.append(s["reason"])
+    return ", ".join(bits)
+
+
+def current(name):
+    """(state, the run this state is about is the latest request)."""
+    s, r = state(name), request(name)
+    return s, bool(r.get("id")) and s.get("id") == r.get("id")
+
+
+def code_of(s):
+    if s.get("state") == "running":
+        return 75
+    return 0 if s.get("state") == "exited" and s.get("exit_code") == 0 else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="hive-job", description="task jobs: long runs outside your session")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    st = sub.add_parser("start")
+    st.add_argument("name")
+    st.add_argument("--gpu", action="store_true")
+    st.add_argument("--hours", type=float, default=168)
+    w = sub.add_parser("wait")
+    w.add_argument("name")
+    w.add_argument("--minutes", type=float, default=9)
+    sub.add_parser("list")
+    s = sub.add_parser("status")
+    s.add_argument("name")
+    lg = sub.add_parser("log")
+    lg.add_argument("name")
+    lg.add_argument("-n", type=int, default=40)
+    sp = sub.add_parser("stop")
+    sp.add_argument("name")
+    argv = sys.argv[1:]
+    command = []
+    if argv[:1] == ["start"]:   # everything after the first -- is the command, never options
+        if "--" not in argv:
+            print("usage: hive-job start <name> [--gpu] [--hours N] -- <command ...>", file=sys.stderr)
+            return 2
+        i = argv.index("--")
+        argv, command = argv[:i], argv[i + 1:]
+    a = ap.parse_args(argv)
+    import re
+    if getattr(a, "name", None) is not None and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", a.name):
+        print("a job name is lowercase letters, digits and -, at most 40", file=sys.stderr)
+        return 2
+
+    if a.cmd == "start":
+        cmd = command
+        if not cmd:
+            print("usage: hive-job start <name> [--gpu] [--hours N] -- <command ...>", file=sys.stderr)
+            return 2
+        command = cmd[0] if len(cmd) == 1 else " ".join(_quote(c) for c in cmd)
+        s, cur = current(a.name)
+        if cur and s.get("state") == "running":
+            print(f"{line(a.name)}\nalready running: stop it first, or use another name", file=sys.stderr)
+            return 1
+        d = JOBS / a.name
+        d.mkdir(parents=True, exist_ok=True)
+        rid = time.strftime("%Y%m%d%H%M%S") + "-" + secrets.token_hex(3)
+        tmp = d / ".request.tmp"
+        tmp.write_text(json.dumps({"id": rid, "command": command, "gpu": a.gpu, "hours": a.hours}, indent=2) + "\n")
+        os.replace(tmp, d / "request.json")
+        (d / "stop").unlink(missing_ok=True)
+        print(f"asked the host to start {a.name} (run {rid}); it picks requests up every minute")
+        for _ in range(30):   # up to 150 s
+            time.sleep(5)
+            s, cur = current(a.name)
+            if cur and s.get("state") != "waiting":
+                print(line(a.name))
+                return 0 if s.get("state") == "running" else 1
+        print(line(a.name))
+        print("not picked up yet: check with ./hive-job list (the supervisor may be busy)")
+        return 75
+
+    if a.cmd == "list":
+        names = sorted(p.name for p in JOBS.iterdir() if p.is_dir()) if JOBS.is_dir() else []
+        for n in names:
+            print(line(n))
+        if not names:
+            print("no jobs")
+        return 0
+
+    if not (JOBS / a.name).is_dir():
+        print(f"no job {a.name}", file=sys.stderr)
+        return 2
+
+    if a.cmd == "status":
+        print(line(a.name))
+        print(tail(a.name, 15))
+        s, cur = current(a.name)
+        return code_of(s) if cur else 75
+
+    if a.cmd == "log":
+        print(tail(a.name, a.n))
+        return 0
+
+    if a.cmd == "stop":
+        s, cur = current(a.name)
+        if not (cur and s.get("state") == "running"):
+            print(line(a.name))
+            return 0
+        (JOBS / a.name / "stop").write_text(s["id"] + "\n")
+        for _ in range(30):
+            time.sleep(5)
+            s, cur = current(a.name)
+            if s.get("state") != "running":
+                break
+        print(line(a.name))
+        return 0 if s.get("state") != "running" else 75
+
+    if a.cmd == "wait":
+        end = time.time() + a.minutes * 60
+        while True:
+            s, cur = current(a.name)
+            if cur and s.get("state") in ENDED:
+                print(line(a.name))
+                print(tail(a.name, 15))
+                return code_of(s)
+            if time.time() >= end:
+                print(line(a.name))
+                print(tail(a.name, 5))
+                return 75
+            time.sleep(min(30, max(1, end - time.time())))
+
+
+def _quote(s):
+    import shlex
+    return shlex.quote(s)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
