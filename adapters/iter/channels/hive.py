@@ -354,12 +354,18 @@ class Hive:
         where = f"{repo}@{sha[:12]}" + (f":{path}" if path else "")
         if repo != self.ws["repository"] or not path:
             return f"({where})"
+        text = self.pin_text(pin)
+        if not text:
+            return f"({where}: not readable in {self.ws['clone']})"
+        return f"({where})\n{text[:MAX_TEXT]}" + ("\n[... truncated]" if len(text) > MAX_TEXT else "")
+
+    def pin_text(self, pin):
+        """A workspace pin's whole text; "" when it isn't a workspace file or can't be read."""
+        if not pin or pin.get("repository") != self.ws["repository"] or not pin.get("path"):
+            return ""
         clone = self.ws["clone"]
         self.git(clone, "fetch", "-q", "origin", check=False)
-        text = self.git(clone, "show", f"{sha}:{path}", check=False)
-        if not text:
-            return f"({where}: not readable in {clone})"
-        return f"({where})\n{text[:MAX_TEXT]}" + ("\n[... truncated]" if len(text) > MAX_TEXT else "")
+        return self.git(clone, "show", f"{pin.get('commit_oid', '').split(':')[-1]}:{pin['path']}", check=False)
 
     def attachments(self, tid, pin):
         """The files in the folder beside an order (orders/<name>.md: orders/<name>/), at the order's commit, copied
@@ -613,6 +619,67 @@ def find_task(h, st, task_id, roles=("owner",)):
     return mine[0]
 
 
+SELF_CHECK_HEAD = re.compile(r"^(#{1,6})[ \t]*self[- ]?check\b", re.I | re.M)
+USELESS_LINE = re.compile(r"^\W*useless if\b", re.I)
+
+
+def self_check_items(order):
+    """The rows a result's Self-check owes its order: A1, A2, ... for each top-level item listed under the order's
+    Acceptance heading, U1, ... for each "Useless if" line. None when the order has no Acceptance heading (a
+    proposal, an order not written to the template): then nothing is owed."""
+    items, useless, inside, found = [], 0, False, False
+    for ln in (order or "").splitlines():
+        if USELESS_LINE.match(ln):
+            useless += 1
+        elif re.match(r"^#{1,6}\s", ln):
+            inside = bool(re.match(r"^#{1,6}\s*acceptance\b", ln, re.I))
+            found = found or inside
+        elif inside and re.match(r"^(\d+[.)]|[-*+])\s+\S", ln):
+            items.append(f"A{len(items) + 1}")
+    return items + [f"U{i + 1}" for i in range(useless)] if found else None
+
+
+def self_check_gaps(order, report):
+    """What a result report still owes its order's Self-check: [] when nothing; ["section"] when it has no
+    "## Self-check" section; else the labels of the missing rows."""
+    need = self_check_items(order)
+    if need is None:
+        return []
+    m = SELF_CHECK_HEAD.search(report or "")
+    if not m:
+        return ["section"]
+    body = report[m.end():]
+    end = re.search(r"^#{1,%d}\s" % len(m.group(1)), body, re.M)
+    body = body[:end.start()] if end else body
+    return [k for k in need if not re.search(r"(?<![A-Za-z0-9])%s(?!\d)" % k, body)]
+
+
+SELF_CHECK_HOW = ("one row per item, labelled as the order numbers them (A1, A2, ... for its Acceptance items, U1, ... "
+                  "for its \"Useless if\" lines), each saying done or not done and its evidence: the commit, file, "
+                  "or command and what it printed. Then the standing checks, each yes, no or n/a with how you know: "
+                  "everything the order asks for committed and pushed (git status clean), checksums pass, credit given "
+                  "for code or data you used, no note or chat text in a repository, the full test suite run, the "
+                  "report's numbers from the final runs only. A row you can't mark done means the result isn't "
+                  "ready: finish it, or block with the question")
+
+
+def self_check_hint(order):
+    """The line a new task's message adds about the Self-check its result will owe; "" when it owes none."""
+    need = self_check_items(order)
+    if need is None:
+        return ""
+    return (f"\n\nYour result report must include a \"## Self-check\" section, written before you post: "
+            f"{SELF_CHECK_HOW}. Rows owed here: {', '.join(need) or 'none listed, but the section is still checked'}. "
+            f"A result without them isn't posted.")
+
+
+def self_check_refusal(gaps):
+    what = ("it has no \"## Self-check\" section" if gaps == ["section"]
+            else f"its \"## Self-check\" section has no row for {', '.join(gaps)}")
+    return (f"result not posted: {what}. The section answers the order item by item: {SELF_CHECK_HOW}. Nothing was "
+            f"committed or staged; post the result again with the section.")
+
+
 def short_question(text: str, n: int = 500) -> str:
     """A question's first line for task.blocked's reason (the record holds 500 characters; the chat shows it, with
     the whole question as a file): a longer one ends at the last sentence end, else word break, with " …"."""
@@ -776,6 +843,10 @@ def do(h, req):
     if action == "result":
         if not text:
             raise Failed("a result needs its report text")
+        if h.c.get("self_check", True):         # the report answers its order item by item (config: false turns it off)
+            gaps = self_check_gaps(h.pin_text(t.get("order")), text)
+            if gaps:
+                raise Failed(self_check_refusal(gaps))
         refs, base = [], {}
         base = _load(TASKS / f"{tid}.json", {}).get("base", {})
         for r in (t.get("ext") or {}).get("repos") or []:
@@ -823,7 +894,8 @@ def poll(h):
                 why = "closed after a passed review" if t["status"] == "done" else "cancelled"
                 tell(f"Task {tid} ({t.get('title', '')}) is {why}: nothing more to do on it.")
             if t["status"] == "assigned" and prev.get("status") != "assigned":
-                tell(f"New task {tid} for you: {t.get('title', '')}\nOrder: {h.order_text(tid, t.get('order'))}\n\n"
+                hint = self_check_hint(h.pin_text(t.get("order"))) if h.c.get("self_check", True) else ""
+                tell(f"New task {tid} for you: {t.get('title', '')}\nOrder: {h.order_text(tid, t.get('order'))}{hint}\n\n"
                      f"Accept it with hive_task(action='accept', task='{tid}', text='', extra='') when you start.")
             b = t.get("block") or {}
             ans = next((v for v in b.values() if isinstance(v, dict) and "commit_oid" in v), None)

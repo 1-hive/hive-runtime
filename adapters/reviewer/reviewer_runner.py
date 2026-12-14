@@ -144,8 +144,9 @@ def kickoff(h, t):
     cr = t["current_result"]
     lines = [f"# Review {t['id']}: {t.get('title', '')}", "",
              f"You are {h.actor}, an independent reviewer. Judge the result below against its order. Re-run what "
-             "matters; don't trust the report's claims, and don't fix anything. Write your findings with evidence, "
-             "then end with one line: VERDICT: passed, VERDICT: failed, or VERDICT: needs_information.", "",
+             "matters; don't trust the report's claims, and don't fix anything. If the report has a Self-check section, "
+             "check its rows against the order and the evidence: a row marked done whose evidence doesn't hold, or "
+             "an order item it skips, is a finding. Write your findings with evidence, then end with one line: VERDICT: passed, VERDICT: failed, or VERDICT: needs_information.", "",
              "## Order", h.read_pin(t.get("order")), "", f"## Result (by {cr.get('author')})", h.read_pin(cr.get("pin"))]
     refs, evs = {}, []
     try:
