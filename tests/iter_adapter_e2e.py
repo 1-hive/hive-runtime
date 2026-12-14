@@ -234,6 +234,18 @@ def main():
         hive("sup", "emit", "task.nudged", "--task", "t1", "--data", json.dumps({"reason": "no check-in for 40 min"}))
         w1.wait_for("Nudge on t1 from the supervisor")
         assert "no check-in for 40 min" in w1.heard[-1], w1.heard[-1]
+        # a note from the chief of staff (record A8): delivered like a nudge where the policy has it; refused as an
+        # unknown event type where it doesn't yet
+        r = subprocess.run([*HIVE, "emit", "task.noted", "--task", "t1", "--data", json.dumps({"message": "Use line a."})],
+                           capture_output=True, text=True,
+                           env={**env, "HIVE_URL": base, "HIVE_ID": "iterhive", "HIVE_KEY_FILE": str(tmp / "cos.key")})
+        if r.returncode == 0:
+            w1.wait_for("Note on t1 from the chief of staff")
+            assert "Use line a." in w1.heard[-1], w1.heard[-1]
+            print("  a note from the chief of staff delivered (A8)")
+        else:
+            assert json.loads(r.stdout).get("code") == "UNKNOWN_EVENT_TYPE", r.stdout + r.stderr
+            print("  task.noted refused as unknown: this policy has no A8 yet")
         w1.send("Started; nothing surprising.")
         w1.wait_for("OK: progress report on t1")
         w1.tool("block", "t1", "Which line should I add?\nOptions: a or b. Recommend a.", "decision")
@@ -397,6 +409,7 @@ def main():
         print("  hive-task in sidecar mode: inbox from the sidecar, accept queued and answered, a refusal reported")
         fake = tmp / "fake-review.py"
         fake.write_text("import sys, pathlib; k = open(sys.argv[1]).read()\nprint('[[model: claude-fable-5-1]]')\n"
+                        "print('[[cost: ' + '{\"tokens\": 1234, \"usd_micros\": 56}' + ']]')\n"
                         "print('Reviewed:', k.splitlines()[0])\n"
                         f"'tests are not needed' in k and 'Which line?' in k and pathlib.Path({str(tmp / 'qa-seen')!r}).write_text('y')\n"
                         f"'Set up a venv with uv.' in k and pathlib.Path({str(tmp / 'notes-seen')!r}).write_text('y')\n"
@@ -425,10 +438,13 @@ def main():
         rev = [json.loads(l) for l in hive("cos", "events").splitlines() if '"review.recorded"' in l and '"t2"' in l][-1]
         assert rev.get("cause") == {"event": cr2["event_id"]}, rev.get("cause")
         assert (rev["data"].get("ext") or {}).get("model") == "claude-fable-5-1", rev["data"]   # record A7
+        cost = (rev["data"].get("ext") or {}).get("cost") or {}
+        assert cost.get("tokens") == 1234 and cost.get("usd_micros") == 56 and "wall_clock_seconds" in cost, rev["data"]
+        assert ((t2.get("ext") or {}).get("spent") or {}).get("tokens", 0) >= 1234, t2.get("ext")   # the fold sums it
         assert (tmp / "clones" / "code" / ".git").is_dir(), "the reviewer clones a repository it has no clone of"
         assert (tmp / "notes-seen").is_file(), "the hive's review notes are in the kickoff"
         assert (tmp / "qa-seen").is_file(), "the worker's questions and their answers are in the kickoff"
-        print("  reviewer runner: kickoff written, its own clone made, stand-in command ran, verdict passed recorded, cause = the result")
+        print("  reviewer runner: kickoff written, its own clone made, stand-in command ran, verdict passed recorded, cause = the result, its cost on the record")
         hive("cos", "emit", "task.closed", "--task", "t2")
         assert json.loads(hive("cos", "task", "t2"))["task"]["status"] == "done"
         # a task asked for in chat, proposed by the agent through the record; the chief of staff approves or rejects

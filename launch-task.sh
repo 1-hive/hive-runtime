@@ -388,10 +388,46 @@ fi
 # the attempt's Claude Code stream-json log (the message that ran it), else the model the harness was started with.
 MODELENV=(HIVE_MODEL="$AGENT_MODEL")
 case "$HARNESS" in claude-code*) MODELENV+=(HIVE_MODEL_STREAM="$OUT") ;; esac
+
+# ---- the attempt's own tools (task-tools/), first on its PATH through hive.env ------------------------------------
+# `hive` attaches the cost of this actor's attempts since its last report to task.reported, task.result_posted and
+# review.recorded (record Part II's ext.cost: tokens and wall-clock time from the harness's logs, hive_cost.py); it
+# reads which attempts are whose from .hive-task/attempts.jsonl. A worker on Claude Code also gets the notes the chief
+# of staff or the operator leave on its task (task.noted, record A8) through a hook (notes-hook.py), at the start of
+# its session and after its tool calls. Copied fresh at every launch, so a restart runs the current version.
+TT=$DIR/.hive-task
+mkdir -p "$TT/bin"
+cp "$RUNTIME_DIR/task-tools/hive" "$RUNTIME_DIR/task-tools/hive_cost.py" "$RUNTIME_DIR/task-tools/notes-hook.py" "$TT/bin/"
+chmod 0755 "$TT/bin/hive" "$TT/bin/notes-hook.py"
+jq -nc --arg a "$ACTOR" --arg r "$ROLE" --arg h "$HARNESS" --arg o "$OUT" --arg n "$ATTEMPT" --argjson s "$(date +%s)" \
+  '{actor: $a, role: $r, harness: $h, output: $o, attempt: $n, started: $s}' >> "$TT/attempts.jsonl"
+if [ "$ROLE" = worker ]; then
+  case "$HARNESS" in claude-code*)
+    mkdir -p "$DIR/.claude"
+    python3 - "$DIR/.claude/settings.json" "$TT/bin/notes-hook.py" <<'EOF'
+import json, shlex, sys
+path, hook = sys.argv[1], sys.argv[2]
+try:
+    s = json.load(open(path))
+except (OSError, ValueError):
+    s = {}
+s = s if isinstance(s, dict) else {}
+hooks = s.get("hooks") if isinstance(s.get("hooks"), dict) else {}
+mine = {"type": "command", "command": "python3 " + shlex.quote(hook), "timeout": 45}
+for event, extra in (("SessionStart", {}), ("PostToolUse", {"matcher": "*"})):
+    hooks[event] = [g for g in hooks.get(event) or [] if hook not in json.dumps(g)] + [{**extra, "hooks": [mine]}]
+s["hooks"] = hooks
+json.dump(s, open(path, "w"), indent=2)
+EOF
+    ;;
+  esac
+fi
+
 cat > "$DIR/hive.env" <<EOF
 export HIVE_URL=http://$H:$HP HIVE_ID=$HIVE_ID HIVE_KEY_FILE=$KEY HIVE_VIA=$HARNESS:$ACTOR
+export HIVE_ACTOR=$ACTOR HIVE_TASK=$TASK HIVE_TASK_DIR=$DIR
 export HIVEPIN_REPOSITORY_REGISTRY_PATH=$DIR/registry.json
-export PATH=$LOCAL_BIN:\$PATH
+export PATH=$TT/bin:$LOCAL_BIN:\$PATH
 export $(printf '%q ' "${MODELENV[@]}")
 EOF
 

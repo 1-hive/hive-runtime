@@ -143,7 +143,7 @@ def openclaw_agent(a):
     put(json.dumps({"daemon": "sidecar", "root": agent_path(Path(a.queue), maps)}) + "\n",
         home / ".hive" / "config.json", w)
     set_block(w / "AGENTS.md", RULE_TEXT.replace("{cos}", a.cos_handle))
-    set_block(w / "HEARTBEAT.md", f"- Run `{seen} inbox`. If it shows a task, a question's answer, a review or a nudge "
+    set_block(w / "HEARTBEAT.md", f"- Run `{seen} inbox`. If it shows a task, a question's answer, a review, a nudge or a note "
                                   "for you, act on it as the hive skill says; otherwise say nothing about it.")
     skills(conf, add=True)
     if a.hook_token_file:

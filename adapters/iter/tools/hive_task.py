@@ -8,7 +8,9 @@ DESCRIPTION = ("Hive record actions; the hive channel tells you of tasks. action
                "progress, checkpoint (text), block (text = question, starting with a decision card shown in chat: lines 'Status: <where "
                "things stand>', 'Before: <what waits>', '1. <question>? yes: <leads to> / no: <leads to>', "
                "'Recommend: ', 'If nobody answers: ', then a line '---' and the details; extra = decision, "
-               "information, access, external), unblock, result (text = report, starting ## Summary for the asker; push code first), "
+               "information, access, external), unblock, result (text = report, starting ## Summary for the asker, "
+               "with a ## Self-check section answering the order's Acceptance items A1.. and Useless-if lines U1.. "
+               "row by row, each with its evidence; push code first), "
                "review (text = findings; extra = passed, failed, needs_information). task = id (empty: your open "
                "task). Outcomes: hive channel.")
 

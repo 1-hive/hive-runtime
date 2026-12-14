@@ -95,7 +95,7 @@ Read first:
 
 Before any `hive` or `hive-pin` command: `source {{DIR}}/hive.env` (your key only).
 
-Judge the result against the order and the goal. Re-run what matters, in your container; don't trust the report's own claims. Check that nothing was skipped or weakened, and that nothing outside the order's scope changed. Stop every container you start.
+Judge the result against the order and the goal, as the task's answers and notes left them: an answer to the worker's question (`task.answered`) or a note the chief of staff or the operator sent it (`task.noted`; `hive task {task}` lists both) can change what the order asks, and the latest one holds. Re-run what matters, in your container; don't trust the report's own claims. Check that nothing was skipped or weakened, and that nothing outside the order's scope changed. Stop every container you start.
 
 Write `{review_path}` on workspace **main**: the verdict, findings with evidence, and what would change the verdict. Commit, pull --rebase, push, then mint its pin (`hive-pin mint workspace {review_path} --output review.pin`), then:
 `hive emit review.recorded --task {task} --data '{{"verdict":"<passed|failed|needs_information>","result_event":"{result_event}"}}' --ref review=review.pin`

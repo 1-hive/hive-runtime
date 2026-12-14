@@ -296,17 +296,35 @@ class Hive:
             return None
         return next((e["event_id"] for e in reversed(evs) if e["type"] in types), None)
 
-    def emit(self, etype, task, data=None, refs=(), cause=None, model=None):
+    def emit(self, etype, task, data=None, refs=(), cause=None, model=None, cost=None):
+        """cost: the record's ext.cost (Part II: tokens, wall_clock_seconds, usd_micros, since this actor's previous
+        cost report on the task). A record that refuses it gets the event without it: cost never fails a post."""
         args = ["emit", etype, "--task", task]
         if cause:
             args += ["--cause-event", cause]
         if model and self.takes_model_flag():
             args += ["--model", model]   # record A7: the model that wrote it (hive-record 1.5.1's hive emit)
+        tail = []
+        for rel, pin in refs:
+            tail += ["--ref", f"{rel}={pin}"]
+        cost = clean_cost(cost)
+        if cost:
+            with_cost = {**(data or {}), "ext": {**((data or {}).get("ext") or {}), "cost": cost}}
+            try:
+                out = self.hive(*args, "--data", json.dumps(with_cost), *tail)
+            except Failed as e:
+                if "SCHEMA_INVALID" not in str(e) or "ext" not in str(e):
+                    raise
+                log(f"the record refused ext.cost on {etype} {task}: {str(e)[-200:]}; posting without it")
+                out = None
+            if out is not None:
+                try:
+                    return json.loads(out)
+                except ValueError:
+                    raise Failed(out.strip()[-400:])
         if data is not None:
             args += ["--data", json.dumps(data)]
-        for rel, pin in refs:
-            args += ["--ref", f"{rel}={pin}"]
-        out = self.hive(*args)
+        out = self.hive(*args, *tail)
         try:
             return json.loads(out)
         except ValueError:
@@ -336,12 +354,18 @@ class Hive:
         where = f"{repo}@{sha[:12]}" + (f":{path}" if path else "")
         if repo != self.ws["repository"] or not path:
             return f"({where})"
+        text = self.pin_text(pin)
+        if not text:
+            return f"({where}: not readable in {self.ws['clone']})"
+        return f"({where})\n{text[:MAX_TEXT]}" + ("\n[... truncated]" if len(text) > MAX_TEXT else "")
+
+    def pin_text(self, pin):
+        """A workspace pin's whole text; "" when it isn't a workspace file or can't be read."""
+        if not pin or pin.get("repository") != self.ws["repository"] or not pin.get("path"):
+            return ""
         clone = self.ws["clone"]
         self.git(clone, "fetch", "-q", "origin", check=False)
-        text = self.git(clone, "show", f"{sha}:{path}", check=False)
-        if not text:
-            return f"({where}: not readable in {clone})"
-        return f"({where})\n{text[:MAX_TEXT]}" + ("\n[... truncated]" if len(text) > MAX_TEXT else "")
+        return self.git(clone, "show", f"{pin.get('commit_oid', '').split(':')[-1]}:{pin['path']}", check=False)
 
     def attachments(self, tid, pin):
         """The files in the folder beside an order (orders/<name>.md: orders/<name>/), at the order's commit, copied
@@ -595,6 +619,67 @@ def find_task(h, st, task_id, roles=("owner",)):
     return mine[0]
 
 
+SELF_CHECK_HEAD = re.compile(r"^(#{1,6})[ \t]*self[- ]?check\b", re.I | re.M)
+USELESS_LINE = re.compile(r"^\W*useless if\b", re.I)
+
+
+def self_check_items(order):
+    """The rows a result's Self-check owes its order: A1, A2, ... for each top-level item listed under the order's
+    Acceptance heading, U1, ... for each "Useless if" line. None when the order has no Acceptance heading (a
+    proposal, an order not written to the template): then nothing is owed."""
+    items, useless, inside, found = [], 0, False, False
+    for ln in (order or "").splitlines():
+        if USELESS_LINE.match(ln):
+            useless += 1
+        elif re.match(r"^#{1,6}\s", ln):
+            inside = bool(re.match(r"^#{1,6}\s*acceptance\b", ln, re.I))
+            found = found or inside
+        elif inside and re.match(r"^(\d+[.)]|[-*+])\s+\S", ln):
+            items.append(f"A{len(items) + 1}")
+    return items + [f"U{i + 1}" for i in range(useless)] if found else None
+
+
+def self_check_gaps(order, report):
+    """What a result report still owes its order's Self-check: [] when nothing; ["section"] when it has no
+    "## Self-check" section; else the labels of the missing rows."""
+    need = self_check_items(order)
+    if need is None:
+        return []
+    m = SELF_CHECK_HEAD.search(report or "")
+    if not m:
+        return ["section"]
+    body = report[m.end():]
+    end = re.search(r"^#{1,%d}\s" % len(m.group(1)), body, re.M)
+    body = body[:end.start()] if end else body
+    return [k for k in need if not re.search(r"(?<![A-Za-z0-9])%s(?!\d)" % k, body)]
+
+
+SELF_CHECK_HOW = ("one row per item, labelled as the order numbers them (A1, A2, ... for its Acceptance items, U1, ... "
+                  "for its \"Useless if\" lines), each saying done or not done and its evidence: the commit, file, "
+                  "or command and what it printed. Then the standing checks, each yes, no or n/a with how you know: "
+                  "everything the order asks for committed and pushed (git status clean), checksums pass, credit given "
+                  "for code or data you used, no note or chat text in a repository, the full test suite run, the "
+                  "report's numbers from the final runs only. A row you can't mark done means the result isn't "
+                  "ready: finish it, or block with the question")
+
+
+def self_check_hint(order):
+    """The line a new task's message adds about the Self-check its result will owe; "" when it owes none."""
+    need = self_check_items(order)
+    if need is None:
+        return ""
+    return (f"\n\nYour result report must include a \"## Self-check\" section, written before you post: "
+            f"{SELF_CHECK_HOW}. Rows owed here: {', '.join(need) or 'none listed, but the section is still checked'}. "
+            f"A result without them isn't posted.")
+
+
+def self_check_refusal(gaps):
+    what = ("it has no \"## Self-check\" section" if gaps == ["section"]
+            else f"its \"## Self-check\" section has no row for {', '.join(gaps)}")
+    return (f"result not posted: {what}. The section answers the order item by item: {SELF_CHECK_HOW}. Nothing was "
+            f"committed or staged; post the result again with the section.")
+
+
 def short_question(text: str, n: int = 500) -> str:
     """A question's first line for task.blocked's reason (the record holds 500 characters; the chat shows it, with
     the whole question as a file): a longer one ends at the last sentence end, else word break, with " …"."""
@@ -706,11 +791,23 @@ def openclaw_model(db, at, window=1800):
     return None
 
 
+def clean_cost(cost):
+    """The record's ext.cost from what a caller gives: only its three non-negative integer fields; None when empty."""
+    if not isinstance(cost, dict):
+        return None
+    out = {k: int(v) for k, v in cost.items()
+           if k in ("usd_micros", "tokens", "wall_clock_seconds") and isinstance(v, (int, float)) and not isinstance(v, bool)
+           and v >= 0}
+    return out or None
+
+
 def do(h, req):
-    """One queued action. Returns the line the agent sees."""
+    """One queued action. Returns the line the agent sees. req["cost"], when given (the reviewer runner's measure of
+    its review command), goes on the record as the event's ext.cost."""
     st = h.state()
     action, text = req["action"], (req.get("text") or "").strip()
     model, text = action_model(h, req, text)
+    cost = req.get("cost")
     if action == "propose":
         return propose(h, st, text, (req.get("extra") or "").strip())
     t = find_task(h, st, req.get("task", ""))
@@ -729,7 +826,7 @@ def do(h, req):
     if action in ("progress", "checkpoint"):
         if not text:
             raise Failed("a report needs text")
-        e = h.emit("task.reported", tid, {"kind": action}, [("report", h.report(t, action, text))], model=model)
+        e = h.emit("task.reported", tid, {"kind": action}, [("report", h.report(t, action, text))], model=model, cost=cost)
         return f"{action} report on {tid} at position {e['position']}"
     if action == "block":
         needs = req.get("extra") or "decision"
@@ -746,6 +843,10 @@ def do(h, req):
     if action == "result":
         if not text:
             raise Failed("a result needs its report text")
+        if h.c.get("self_check", True):         # the report answers its order item by item (config: false turns it off)
+            gaps = self_check_gaps(h.pin_text(t.get("order")), text)
+            if gaps:
+                raise Failed(self_check_refusal(gaps))
         refs, base = [], {}
         base = _load(TASKS / f"{tid}.json", {}).get("base", {})
         for r in (t.get("ext") or {}).get("repos") or []:
@@ -762,7 +863,7 @@ def do(h, req):
             refs += [("code", h.pin(r, head, name="code")), ("base", h.pin(r, base[r], name="base"))]
         e = h.emit("task.result_posted", tid, None, [("result", h.report(t, "result", text))] + refs,
                    cause=h.last_event(tid, "review.recorded", "task.answered", "task.assigned", "task.reassigned"),
-                   model=model)
+                   model=model, cost=cost)
         _mark(tid, "result_at")
         return f"result posted on {tid} at position {e['position']}; a reviewer will look at it"
     if action == "review":
@@ -772,7 +873,8 @@ def do(h, req):
         if t.get("assigned_reviewer") != h.actor or not t.get("current_result"):
             raise Failed(f"you aren't the assigned reviewer of {tid}'s current result")
         e = h.emit("review.recorded", tid, {"verdict": verdict, "result_event": t["current_result"]["event_id"]},
-                   [("review", h.report(t, "review", text or verdict))], cause=t["current_result"]["event_id"], model=model)
+                   [("review", h.report(t, "review", text or verdict))], cause=t["current_result"]["event_id"], model=model,
+                   cost=cost)
         return f"review of {tid}: {verdict}, at position {e['position']}"
     raise Failed(f"unknown action {action}")
 
@@ -792,7 +894,8 @@ def poll(h):
                 why = "closed after a passed review" if t["status"] == "done" else "cancelled"
                 tell(f"Task {tid} ({t.get('title', '')}) is {why}: nothing more to do on it.")
             if t["status"] == "assigned" and prev.get("status") != "assigned":
-                tell(f"New task {tid} for you: {t.get('title', '')}\nOrder: {h.order_text(tid, t.get('order'))}\n\n"
+                hint = self_check_hint(h.pin_text(t.get("order"))) if h.c.get("self_check", True) else ""
+                tell(f"New task {tid} for you: {t.get('title', '')}\nOrder: {h.order_text(tid, t.get('order'))}{hint}\n\n"
                      f"Accept it with hive_task(action='accept', task='{tid}', text='', extra='') when you start.")
             b = t.get("block") or {}
             ans = next((v for v in b.values() if isinstance(v, dict) and "commit_oid" in v), None)
@@ -840,11 +943,54 @@ def poll(h):
                  f"Report what you're doing with hive_task(action='progress', task='{e['task']}', text='...', extra=''), "
                  f"or block with a question if you're stuck.")
     seen["_nudges"] = max([e["position"] for e in evs], default=nudged_after or 0)
+    deliver_notes(h, st, seen, first)
     _save(SEEN, seen)
     if first:
         mine = [t["id"] for t in st["tasks"].values()
                 if t.get("owner") == h.actor and t["status"] in ("assigned", "in_progress", "blocked")]
         tell(f"hive channel connected as {h.actor}." + (f" Open tasks: {', '.join(mine)}." if mine else ""))
+
+
+NOTE_FROM = {"chief_of_staff": "the chief of staff", "operator": "the operator", "coordinator": "the coordinator"}
+
+
+def note_message(e, h=None):
+    """A task.noted event (record A8) as the agent's message: who wrote it, their words, and the longer text they
+    pinned beside it (a `context` ref), if any."""
+    a = e.get("actor") or {}
+    who = NOTE_FROM.get(a.get("class"), a.get("class") or "someone")
+    msg = ((e.get("data") or {}).get("message") or "").strip()
+    for r in e.get("refs") or []:
+        if r.get("rel") == "context" and h is not None:
+            try:
+                msg += "\n\nAttached to the note:\n" + h.read_pin(r.get("pin"))
+            except Exception as ex:   # the note itself still goes
+                msg += f"\n\n(A document attached to the note couldn't be read: {ex})"
+    return (f"Note on {e.get('task')} from {who} ({a.get('id', '?')}):\n{msg}\n\n"
+            "This is a message for you as the task's owner, not a new task: keep working on the task with it in mind, "
+            f"and say what you did about it in your next report (hive_task(action='progress', task='{e.get('task')}', "
+            "text='...', extra='')).")
+
+
+def deliver_notes(h, st, seen, first):
+    """Notes to this agent's tasks from the chief of staff, an operator or a coordinator (task.noted, record A8), each
+    delivered once, as a message, like a nudge. The first poll after the channel's state was lost only sets where to start, as for
+    nudges; a channel that kept its state but has no notes cursor yet (it ran before A8) starts from the beginning,
+    where there is nothing older than A8. A record without A8 has no such events: nothing to deliver."""
+    after = seen.get("_notes")
+    if after is None and not first:
+        after = 0
+    try:
+        out = h.hive("events", "--after", str(after or 0), "--type", "task.noted")
+    except Failed as e:
+        log(f"notes: {e}")
+        return
+    evs = [json.loads(x) for x in out.splitlines() if x.strip()]
+    for e in evs:
+        t = st["tasks"].get(e.get("task")) or {}
+        if after is not None and t.get("owner") == h.actor and e.get("type") == "task.noted":
+            tell(note_message(e, h))
+    seen["_notes"] = max([e["position"] for e in evs], default=after or 0)
 
 
 CODE_SUFFIXES = (".py", ".metta", ".sh", ".js", ".ts")   # untracked files that count as code

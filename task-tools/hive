@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""`hive` in a task folder (launch-task.sh puts .hive-task/bin first on the attempt's PATH, through hive.env): the
+record's own CLI, with the attempt's cost attached to what the agent reports.
+
+On `hive emit task.reported|task.result_posted|review.recorded --task T`, it adds ext.cost (hive_cost.py: tokens and
+wall-clock time from the harness's logs of this actor's attempts in this folder since its previous cost report; dollars
+only where the harness gave them for all of it) unless the agent's --data already has one, and remembers what it
+reported once the record has the event. A cost that can't be read, or a record that refuses ext.cost, is never the
+post's failure: it posts without it. Everything else goes to the real `hive` untouched.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+
+def real_hive() -> str:
+    if os.environ.get("HIVE_REAL_BIN"):
+        return os.environ["HIVE_REAL_BIN"]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d:
+            continue
+        p = Path(d) / "hive"
+        try:
+            if p.resolve().parent != HERE and p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+        except OSError:   # a folder on PATH it can't read
+            continue
+    sys.exit("hive: the record's CLI isn't on PATH")
+
+
+def log(msg: str) -> None:
+    try:
+        with open(HERE.parent / "cost.log", "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {msg}\n")
+    except OSError:
+        pass
+
+
+def opt(args, name):
+    """(index of the option's value, value) for --name V or --name=V; (None, None) when absent."""
+    for i, a in enumerate(args):
+        if a == name and i + 1 < len(args):
+            return i + 1, args[i + 1]
+        if a.startswith(name + "="):
+            return i, a[len(name) + 1:]
+    return None, None
+
+
+def with_cost(args):
+    """(args with ext.cost in --data, pending state) or (None, None) when this call takes no cost."""
+    if len(args) < 2 or args[0] != "emit":
+        return None, None
+    import hive_cost
+    if args[1] not in hive_cost.COST_TYPES:
+        return None, None
+    _, task = opt(args, "--task")
+    actor = os.environ.get("HIVE_ACTOR") or os.environ.get("HIVE_VIA", "").rpartition(":")[2]
+    if not task or not actor:
+        return None, None
+    i, raw = opt(args, "--data")
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        return None, None
+    if not isinstance(data, dict) or not isinstance(data.get("ext", {}), dict) or "cost" in (data.get("ext") or {}):
+        return None, None
+    task_dir = Path(os.environ.get("HIVE_TASK_DIR") or HERE.parent.parent)
+    cost, pend = hive_cost.pending(task_dir, actor, task)
+    if not cost:
+        return None, None
+    data["ext"] = {**(data.get("ext") or {}), "cost": cost}
+    new = list(args)
+    if i is None:
+        new += ["--data", json.dumps(data)]
+    elif new[i].startswith("--data="):
+        new[i] = "--data=" + json.dumps(data)
+    else:
+        new[i] = json.dumps(data)
+    return new, pend
+
+
+def main() -> int:
+    hive, args = real_hive(), sys.argv[1:]
+    try:
+        new, pend = with_cost(args)
+    except Exception as e:   # never the post's failure
+        log(f"no cost for {args[:2]}: {type(e).__name__}: {e}")
+        new, pend = None, None
+    if not new:
+        os.execv(hive, [hive, *args])
+    r = subprocess.run([hive, *new], capture_output=True, text=True)
+    if r.returncode != 0 and "SCHEMA_INVALID" in (r.stdout + r.stderr) and "ext" in (r.stdout + r.stderr):
+        log(f"the record refused ext.cost on {args[1]}: {(r.stdout + r.stderr).strip()[-300:]}; posting without it")
+        os.execv(hive, [hive, *args])
+    sys.stdout.write(r.stdout)
+    sys.stderr.write(r.stderr)
+    if r.returncode == 0:
+        import hive_cost
+        hive_cost.commit(pend)
+    return r.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

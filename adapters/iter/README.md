@@ -98,7 +98,7 @@ First run (2026-10-23) on the three Iter variants of the proto-hive (ProtoCosmo2
 
 `tests/iter_adapter_e2e.py` runs a worker and a reviewer on a scratch record, the way `iter.py` calls channels and tools (a new process per call, from the agent's folder). The worker runs in sidecar mode and the reviewer in spawned mode. The task goes through:
 1. assigned, accepted;
-2. progress, through the tool and through `send`, and a nudge from the supervisor, delivered as a message;
+2. progress, through the tool and through `send`, and a nudge from the supervisor, delivered as a message (and a note from the chief of staff or the operator, `task.noted`, the same way);
 3. blocked, answered, unblocked;
 4. a result refused until pushed, then a result with code and base pins;
 5. a failed review, a new result, a passing review;

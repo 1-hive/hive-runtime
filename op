@@ -22,6 +22,10 @@
 #                               it resolves the escalation; on a running one (e.g. to move it to the model a new
 #                               route override names) it asks the supervisor directly. The record says the operator
 #                               asked for it.
+#   op note <task> [message]    tell the task's owner something while it works (the message, or stdin; up to 4000
+#                               characters): a task.noted event (record A8), delivered into the owner's next turn as
+#                               a note from the operator. Changes nothing else on the task. A record whose policy
+#                               doesn't have A8 yet refuses it, and this says so
 #   op skills                   the hive's registered skills (One Hive R4) and any drift in the open task folders
 #   op chat [message]           tell the chief of staff something (the arguments, or stdin) and print its reply; logged
 #                               as your words (operator_words.py), so a goal it proposes because you asked can start
@@ -127,6 +131,30 @@ print("yes" if esc else "no")') || exit 1
                  --data "$(json resolution "$(printf 'Restart: %s' "$note" | cut -c1-500)")" 2>&1) \
              && python3 -c 'import json,sys; e=json.loads(sys.stdin.read()); print("ok: escalation resolved on", e["task"], "at position", e["position"], "(the supervisor restarts the worker within a minute or two)")' <<<"$out" \
              || { echo "refused: $out" >&2; exit 1; } ;;
+  note)    need "note <task> <message> (or the message on stdin)" "${1:-}"
+           task=$1; shift
+           if [ $# -gt 0 ]; then msg="$*"; else msg=$(cat); fi
+           data=$(printf '%s' "$msg" | python3 -c '
+import json, sys
+m = sys.stdin.read().strip()
+if not m: sys.exit("op note: the message is empty")
+if len(m) > 4000: sys.exit(f"op note: the message is {len(m)} characters; a note holds at most 4000")
+print(json.dumps({"message": m}))') || exit 2
+           if out=$("$HIVE" emit task.noted --task "$task" --data "$data" 2>&1); then
+             python3 -c 'import json,sys; e=json.loads(sys.stdin.read()); print("ok: task.noted on", e["task"], "at position", e["position"], "(its owner gets it in its next turn)")' <<<"$out"
+           else
+             python3 -c '
+import json, sys
+out = sys.stdin.read()
+try:
+    r = json.loads(out)
+except ValueError:
+    sys.exit("failed: " + out.strip()[-600:])
+if r.get("code") == "UNKNOWN_EVENT_TYPE":
+    sys.exit("refused: this record does not take notes yet: task.noted is record amendment A8, and this hive'"'"'s policy "
+             "does not include it (" + str(r.get("reason")) + "). Apply the A8 policy first; nothing was sent.")
+sys.exit("refused: " + str(r.get("code")) + ": " + str(r.get("reason")))' <<<"$out"
+           fi ;;
   chat)    if [ $# -gt 0 ]; then msg="$*"; else msg=$(cat); fi
            [ -n "${msg//[[:space:]]/}" ] || { echo "usage: op chat <message> (or the message on stdin)" >&2; exit 2; }
            R=$(dirname "$(readlink -f "$0")")
