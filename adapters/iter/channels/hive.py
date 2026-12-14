@@ -621,6 +621,25 @@ def find_task(h, st, task_id, roles=("owner",)):
 
 SELF_CHECK_HEAD = re.compile(r"^(#{1,6})[ \t]*self[- ]?check\b", re.I | re.M)
 USELESS_LINE = re.compile(r"^\W*useless if\b", re.I)
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def unfenced(text):
+    """The text with every line inside a fenced code block (``` or ~~~) and its fence lines blanked to spaces, so a
+    "# comment" or "- flag" in a code sample reads as neither a heading nor a list item; same length, same offsets."""
+    out, fence = [], None
+    for ln in (text or "").splitlines(keepends=True):
+        m = FENCE.match(ln)
+        if fence is None and m:
+            fence = m.group(1)
+        elif fence is not None:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not ln[m.end():].strip():
+                fence = None
+        else:
+            out.append(ln)
+            continue
+        out.append("".join(c if c in "\r\n" else " " for c in ln))
+    return "".join(out)
 
 
 def self_check_items(order):
@@ -628,7 +647,7 @@ def self_check_items(order):
     Acceptance heading, U1, ... for each "Useless if" line. None when the order has no Acceptance heading (a
     proposal, an order not written to the template): then nothing is owed."""
     items, useless, inside, found = [], 0, False, False
-    for ln in (order or "").splitlines():
+    for ln in unfenced(order).splitlines():       # code samples in the order are neither headings nor items
         if USELESS_LINE.match(ln):
             useless += 1
         elif re.match(r"^#{1,6}\s", ln):
@@ -645,12 +664,12 @@ def self_check_gaps(order, report):
     need = self_check_items(order)
     if need is None:
         return []
-    m = SELF_CHECK_HEAD.search(report or "")
+    plain = unfenced(report)                      # a "# ..." line in a code sample neither opens nor ends the section
+    m = SELF_CHECK_HEAD.search(plain)
     if not m:
         return ["section"]
-    body = report[m.end():]
-    end = re.search(r"^#{1,%d}\s" % len(m.group(1)), body, re.M)
-    body = body[:end.start()] if end else body
+    end = re.compile(r"^#{1,%d}\s" % len(m.group(1)), re.M).search(plain, m.end())
+    body = report[m.end():end.start() if end else len(report)]   # rows may be written inside a code block too
     return [k for k in need if not re.search(r"(?<![A-Za-z0-9])%s(?!\d)" % k, body)]
 
 
