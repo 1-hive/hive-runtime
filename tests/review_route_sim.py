@@ -164,6 +164,28 @@ check("Sol down for its own reason (not the account): Astra stays available",
 FLOOR.clear(); DETAIL.clear(); rr.read_floor()
 check("Sol back: nothing left down", not rr.down_since, rr.down_since)
 
+# fresh eyes: a reviewer that sent the task back its last 2 times doesn't get the next result, when another can
+def sent_back(tid, *who, verdict="failed"):
+    EVENTS[tid] = [{"type": "review.recorded", "actor": {"id": w}, "data": {"verdict": verdict,
+                    "result_event": f"r{i}"}} for i, w in enumerate(who)]
+sent_back("fe1", "reviewer.claude", "reviewer.claude")
+check("standard order, Fable sent it back twice: Astra, fresh eyes",
+      run(task("fe1", "standard.md")) == ["reviewer.astra"] and "fresh eyes after reviewer.claude" in logs[-1], logs[-3:])
+sent_back("fe2", "reviewer.astra", "reviewer.claude")
+check("two reviewers, one each: the first pick as usual", run(task("fe2", "standard.md")) == ["reviewer.claude"], logs[-3:])
+sent_back("fe3", "reviewer.claude")
+check("sent back once: the first pick as usual", run(task("fe3", "standard.md")) == ["reviewer.claude"], logs[-3:])
+sent_back("fe4", "reviewer.claude", "reviewer.claude", verdict="passed")
+check("passed: the first pick as usual", run(task("fe4", "standard.md")) == ["reviewer.claude"], logs[-3:])
+sent_back("fe5", "reviewer.light", "reviewer.light")
+check("no other reviewer can take it: the same one rather than none",
+      run(task("fe5", "light.md")) == ["reviewer.light"], logs[-3:])
+FLOOR["reviewer.astra"] = "cantrun"; rr.read_floor()
+sent_back("fe6", "reviewer.claude", "reviewer.claude")
+check("the only other one down: the same one rather than waiting",
+      run(task("fe6", "standard.md")) == ["reviewer.claude"], logs[-3:])
+FLOOR.clear(); rr.read_floor()
+
 # a router that fails
 rr.TABLE = str(TMP / "missing.json")
 check("router fails: HIVE_REVIEWERS as before", run(task("f1", "strong.md")) == ["reviewer.astra"]

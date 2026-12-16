@@ -38,6 +38,10 @@ LOG = os.environ.get("HIVE_REVIEW_ROUTE_LOG") or str(hp.WORK_DIR / ".route" / "r
 ROUTE_DIR = os.environ.get("HIVE_ROUTE_DIR") or str(hp.REPOS_DIR / "hive-route")
 FLOOR_URL = os.environ.get("HIVE_FLOOR_URL", "http://127.0.0.1:8476").rstrip("/")
 MOVE_AFTER = int(os.environ.get("HIVE_REVIEW_MOVE_SECONDS") or 600)
+# Fresh eyes (v0.5.92): a reviewer whose last FRESH_AFTER reviews of a task all sent it back doesn't get its next
+# result, when another reviewer can take it (0: off). Why: on the proto-hive 12-09..15 one reviewer sent a task back
+# seven times, each time on a point it hadn't raised before; another passed the next result half an hour later.
+FRESH_AFTER = int(os.environ.get("HIVE_REVIEW_FRESH_AFTER") or 2)
 DOWN = ("cantrun", "offline", "nodata")   # Floor states in which a reviewer takes no work (nodata: no beacon yet, e.g. not started)
 # A Floor reason that is the account's, not the reviewer's (reviewer_runner: "its model account hit a usage limit: …")
 ACCOUNT_SIGNS = ("model account hit", "out of credits", "usage limit", "spend limit", "credit balance", "hit your limit",
@@ -163,8 +167,30 @@ def author_of(actor: str | None) -> dict:
     return {"family": "unknown"}     # not in the table: RT4 can't rule anyone out (logged in the decision)
 
 
-def decide(t: dict, reason: str = "new", moving_off: str | None = None) -> dict:
-    """hive-route's decision for the review of t's current result. Raises if hive-route fails."""
+def worn_out(events: list[dict]) -> str | None:
+    """The reviewer whose last FRESH_AFTER reviews of the task all sent it back (one reviewer, no pass): its next
+    result goes to another reviewer when one can take it. None otherwise."""
+    if FRESH_AFTER <= 0:
+        return None
+    last = [e for e in events if e.get("type") == "review.recorded"][-FRESH_AFTER:]
+    who = {(e.get("actor") or {}).get("id") for e in last}
+    if len(last) == FRESH_AFTER and len(who) == 1 and all((e.get("data") or {}).get("verdict") != "passed" for e in last):
+        return who.pop()
+    return None
+
+
+def decide(t: dict, reason: str = "new", moving_off: str | None = None, fresh_from: str | None = None) -> dict:
+    """hive-route's decision for the review of t's current result. Raises if hive-route fails. fresh_from: a reviewer
+    to pass over for fresh eyes (worn_out); if then no reviewer can take it, decided again without that."""
+    d = _decide(t, reason, moving_off, fresh_from)
+    if fresh_from and d.get("decision") != "route":
+        d = _decide(t, reason, moving_off, None)
+    elif fresh_from:
+        d["fresh_from"] = fresh_from
+    return d
+
+
+def _decide(t: dict, reason: str, moving_off: str | None, fresh_from: str | None) -> dict:
     res = t["current_result"]
     facts, hint = order_facts(order_text(t.get("order")))
     req = {"task": t["id"], "attempt": f"{t['id']}.review.{res['event_id'][:13]}" + (".move" if moving_off else ""),
@@ -175,6 +201,9 @@ def decide(t: dict, reason: str = "new", moving_off: str | None = None) -> dict:
     if hint:
         req["hint"] = hint
     un = unavailable(moving_off)
+    for rid, r in (routes().items() if fresh_from else ()):
+        if r.get("actor") == fresh_from and rid not in un:
+            un[rid] = f"sent this task back {FRESH_AFTER} times in a row: fresh eyes for its next result"
     if un:
         req["unavailable"] = un
     os.makedirs(os.path.dirname(LOG) or ".", exist_ok=True)

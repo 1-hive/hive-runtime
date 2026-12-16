@@ -277,17 +277,19 @@ def assign(t: dict, reviewer: str, dry: bool, why: str) -> None:
     log(f"review.assigned {task} -> {reviewer} at position {ev['position']} (runs elsewhere; {why})")
 
 
-def routed(t: dict, dry: bool, retry_at: dict) -> bool:
-    """Assign the current result to the long-lived reviewer the router picks. False: use REVIEWERS."""
+def routed(t: dict, dry: bool, retry_at: dict, events: list[dict] | None = None) -> bool:
+    """Assign the current result to the long-lived reviewer the router picks (another than the one that sent the task
+    back the last times, rr.worn_out, when one can take it). False: use REVIEWERS."""
     task, res = t["id"], t["current_result"]
     try:
-        d = rr.decide(t)
+        d = rr.decide(t, fresh_from=rr.worn_out(events or []))
     except Exception as e:
         log(f"{task}: review routing failed, using HIVE_REVIEWERS: {e}")
         return False
     actor = d.get("actor")
     if d["decision"] == "route" and actor and long_lived(actor) and actor != res.get("author"):
-        assign(t, actor, dry, f"routed: {d['route_id']}, tier {d['tier']}")
+        fresh = f"; fresh eyes after {d['fresh_from']} sent it back {rr.FRESH_AFTER} times" if d.get("fresh_from") else ""
+        assign(t, actor, dry, f"routed: {d['route_id']}, tier {d['tier']}{fresh}")
         return True
     if d["decision"] == "wait":
         retry_at[res["event_id"]] = time.time() + WAIT_RETRY
@@ -333,7 +335,7 @@ def dispatch(t: dict, state: dict, dry: bool, retry_at: dict, events: list[dict]
     repos = (t.get("ext") or {}).get("repos") or []
     extra = " ".join(r for r in repos if r != CODE_HOME)
     again = relaunch_of(t, events)   # already assigned, not running: relaunch, don't re-assign
-    if not again and rr.enabled() and routed(t, dry, retry_at):
+    if not again and rr.enabled() and routed(t, dry, retry_at, events):
         return
     for reviewer in ([again[0]] if again else [r for r in REVIEWERS if r != author]):
         if long_lived(reviewer) and not again:

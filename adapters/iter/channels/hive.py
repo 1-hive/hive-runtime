@@ -682,6 +682,33 @@ SELF_CHECK_HOW = ("one row per item, labelled as the order numbers them (A1, A2,
                   "ready: finish it, or block with the question")
 
 
+def uncommitted_named(h, clone, report):
+    """Files the report names (by their path in the repository, or by a file name of 8 or more characters with a
+    dot) that are untracked or changed and not committed in the clone: evidence the reviewer won't see (v0.5.92: 10 of
+    the proto-hive's 103 failed reviews in December were evidence not committed). Ignored files aren't counted."""
+    try:
+        out = h.git(clone, "status", "--porcelain", "-z", "--untracked-files=all", check=False)
+    except Exception:
+        return []
+    names, parts = [], out.split("\0")
+    i = 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        code, path = entry[:2], entry[3:]
+        if code[0] in "RC":
+            i += 1                                     # a rename's old path follows
+        if code == "  " or code[1] == "D" or code[0] == "D":
+            continue
+        base = path.rsplit("/", 1)[-1]
+        named = lambda n: re.search(r"(?<![\w.-])" + re.escape(n) + r"(?![\w-])", report)
+        if named(path) or (len(base) >= 8 and "." in base and named(base)):
+            names.append(path)
+    return names
+
+
 def self_check_hint(order):
     """The line a new task's message adds about the Self-check its result will owe; "" when it owes none."""
     need = self_check_items(order)
@@ -1034,6 +1061,11 @@ def do(h, req):
         base = _load(TASKS / f"{tid}.json", {}).get("base", {})
         for r in (t.get("ext") or {}).get("repos") or []:
             clone, head = h.work(r, tid)
+            loose = uncommitted_named(h, clone, text)
+            if loose:
+                raise Failed(f"the report names files that aren't committed in {r} ({clone}): {', '.join(loose[:10])}"
+                             f"{' and more' if len(loose) > 10 else ''}. The reviewer reads only what is committed: "
+                             f"commit them on hive/{tid}, or take their names out of the report, then post again")
             base[r] = base_for(h, clone, head, base.get(r), start_tip(h, clone, r, t))   # none recorded: the clone came later
             if head == base[r]:
                 raise Failed(f"no work to post for {r}: {clone}, where the hive reads {r}, is at the task's base "
