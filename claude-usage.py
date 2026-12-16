@@ -26,6 +26,16 @@ it back at 95 %). Of two accounts, the first is the primary and the second the f
 apply command runs (it can take many minutes; the switch carries "applying": true until it ends), and again after
 with its outcome.
 
+With "rank": "soonest_reset" in "switch", "order" is re-sorted at every probe by when each account's weekly window
+resets, soonest first (Andy, 2026-12-16: an account's unused weekly usage is lost at its reset, so spend first what
+expires first; e.g. his personal account, half unused and resetting on the 18th, before the hive's, resetting on
+the 19th). Accounts with no weekly reading (not set up, refused, never read) keep their places after the others.
+Everything above then works on that order: the 5-hour window still gates (an account at `at` in any window can't
+take the hive, and takes it back under `back_under`). A move back to an account ranked earlier, while the one the
+hive runs on still has room, waits until the hive has been on it for "min_stay_seconds" (default 7200): each move
+rebuilds every active agent's prompt cache, which belongs to the account, and costs minutes of OpenClaw calls. A
+move off an account that is full is never held. The default "rank": "order" keeps the order as written.
+
 With "pause" in "switch" (a command, e.g. ["/path/hive-pause", "--auto"]), the hive stops instead of running on
 extra usage (Andy, 2026-12-02): when the account it would run on is at `at` percent, past a limit, on extra usage or
 refused (no account has room), the pause command runs with "stop" and the apply command doesn't (the hive stays
@@ -162,6 +172,23 @@ def order_of(sw: dict) -> list[str]:
     return [x for x in dict.fromkeys(order) if x]
 
 
+MIN_STAY = 7200
+
+
+def ranked(sw: dict, recs: dict) -> list[str]:
+    """The order to run in: "order" as written, or with "rank": "soonest_reset", sorted by each account's weekly
+    reset (soonest first); those without a weekly reading (not set up, refused, never read) after, as written."""
+    order = order_of(sw)
+    if sw.get("rank") != "soonest_reset":
+        return order
+
+    def key(k):
+        r = recs.get(k) or {}
+        t = ((r.get("windows") or {}).get("seven_day") or {}).get("resets_at")
+        return (0, t, order.index(k)) if t and not unmeasured(r) and not refused(r) else (1, 0, order.index(k))
+    return sorted(order, key=key)
+
+
 def limits(sw: dict, rec: dict | None = None) -> tuple[float, float]:
     """(at, back_under): the account's own ("at", "back_under" in its reading, from accounts.json), else the
     switch's. An account with only its own `at` returns under `at` - 5."""
@@ -188,20 +215,22 @@ def room(rec: dict, sw: dict) -> bool:
     return fresh(rec) and not unmeasured(rec) and not hot(rec, limits(sw, rec)[1])
 
 
-def decide(on: str, recs: dict, sw: dict) -> tuple[str, str | None]:
+def decide(on: str, recs: dict, sw: dict, take_back: bool = True) -> tuple[str, str | None]:
     """The account the hive runs on after these readings, and why it moved (None when it stays). The accounts are
     tried in `order_of(sw)`: an earlier one that has room again (under `back_under`) takes the hive back; the one
     it is on keeps it until it reaches `at` (or is past a limit, on extra usage or refused); then the next one with
     room (under `back_under`: a move costs minutes, not worth an account's last few percent) takes it. With none,
-    it goes back to the first whose login works (nothing left to move to; with "pause", plan() pauses instead)."""
+    it goes back to the first whose login works (nothing left to move to; with "pause", plan() pauses instead).
+    take_back False: no move back to an earlier account while the one it is on has room (min_stay_seconds)."""
     order = order_of(sw)
     rec = lambda k: recs.get(k) or {}
     name = lambda k: rec(k).get("name") or k
     i = order.index(on) if on in order else 0
     on = order[i]
-    for k in order[:i]:
+    for k in order[:i] if take_back or full(rec(on), sw) else []:
         if room(rec(k), sw):
-            return k, f"{name(k)} is under {limits(sw, rec(k))[1]:.0f}% again"
+            return k, (f"{name(k)} is under {limits(sw, rec(k))[1]:.0f}% again" if sw.get("rank") != "soonest_reset"
+                       else f"{name(k)}'s weekly window resets first ({_day(rec(k))}): its unused usage would be lost")
     if not full(rec(on), sw):
         return on, None
     r = rec(on)
@@ -228,6 +257,11 @@ def decide(on: str, recs: dict, sw: dict) -> tuple[str, str | None]:
     return on, None
 
 
+def _day(rec: dict) -> str:
+    t = ((rec.get("windows") or {}).get("seven_day") or {}).get("resets_at")
+    return time.strftime("%a %d %b %H:%M UTC", time.gmtime(t)) if t else "?"
+
+
 def room_at(rec: dict, back: float) -> float | None:
     """When the account has room again (under `back` in every window): its latest reset among the full ones; None
     when that can't be known (refused, no reading)."""
@@ -240,12 +274,14 @@ def room_at(rec: dict, back: float) -> float | None:
 
 def plan(conf: dict, recs: dict, before: dict, now: float) -> dict:
     """Where the hive runs after these readings: the "switch" record, before the apply command runs."""
-    sw = conf["switch"]
+    old = before if isinstance(before, dict) else {}
+    sw = {**conf["switch"], "order": ranked(conf["switch"], recs)}
     order = order_of(sw)
     P = order[0]
-    old = before if isinstance(before, dict) else {}
     on_before = old.get("on") if old.get("on") in order else P
-    on, why = decide(on_before, recs, sw)
+    stay = float(sw.get("min_stay_seconds", MIN_STAY))
+    take_back = sw.get("rank") != "soonest_reset" or now - float(old.get("since") or 0) >= stay
+    on, why = decide(on_before, recs, sw, take_back)
     paused, pause_why = bool(old.get("paused")), old.get("pause_reason")
     if sw.get("pause"):
         r = recs.get(on) or {}
@@ -269,6 +305,7 @@ def plan(conf: dict, recs: dict, before: dict, now: float) -> dict:
                          for k in (order[:order.index(on)] if on in order else [])) if t]
     until = min(backs) if backs else None
     rec = {"on": on, "primary": P, "fallback": order[1] if len(order) > 1 else None, "order": order,
+           "rank": sw.get("rank") or "order",
            "full": [k for k in order if k != on and full(recs.get(k) or {}, sw)],
            "at": sw.get("at", 95), "back_under": limits(sw)[1], "from": on_before,
            "since": now if on != on_before else old.get("since", now),

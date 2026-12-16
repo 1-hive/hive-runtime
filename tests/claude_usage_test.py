@@ -352,9 +352,54 @@ def accounts_set_up_and_limits():
           "earlier account's room; full lists the accounts the bots skip")
 
 
+def soonest_reset():
+    """"rank": "soonest_reset": the order sorted by weekly reset, soonest first; the 5-hour window still gates; a move
+    back to an account ranked earlier waits min_stay_seconds, a move off a full one doesn't."""
+    mod = load()
+    D = 86400
+
+    def r(id_, five, week, week_reset, fresh=True):
+        x = rec(id_, five, week=week, fresh=fresh)
+        x["windows"]["seven_day"]["resets_at"] = week_reset
+        return x
+    sw = {"order": ["hive", "andy", "personal"], "rank": "soonest_reset", "at": 95, "back_under": 90}
+    conf = {"switch": sw}
+    # 2026-12-16: the hive's at 95% weekly (resets the 19th), Andy's 40% (the 21st), the personal one 49% (the 18th)
+    now = 1797440000.0
+    recs = {"hive": r("hive", 0.0, 0.95, now + 3.2 * D), "andy": r("andy", 0.14, 0.40, now + 5 * D),
+            "personal": r("personal", 0.03, 0.49, now + 2.1 * D)}
+    assert mod.ranked(sw, recs) == ["personal", "hive", "andy"], mod.ranked(sw, recs)
+    assert mod.ranked({**sw, "rank": "order"}, recs) == ["hive", "andy", "personal"], "the default: as written"
+    s = mod.plan(conf, recs, {"on": "andy", "since": now - 3 * 3600}, now)
+    assert s["on"] == "personal" and s["order"] == ["personal", "hive", "andy"] and s["rank"] == "soonest_reset", s
+    assert "resets first" in s["reason"] and "would be lost" in s["reason"], s["reason"]
+    assert s["full"] == ["hive"], "the hive's at 95%: the bots skip it"
+    # on Andy's for under 2 hours: it stays (each move rebuilds every agent's prompt cache)
+    s2 = mod.plan(conf, recs, {"on": "andy", "since": now - 1800}, now)
+    assert s2["on"] == "andy", s2
+    # ... unless Andy's is full: a move off a full account is never held
+    full_andy = dict(recs, andy=r("andy", 0.97, 0.40, now + 5 * D))
+    assert mod.plan(conf, full_andy, {"on": "andy", "since": now - 60}, now)["on"] == "personal"
+    # the 5-hour window gates: personal at 96% of its 5-hour goes to the next with room (Andy's; the hive's is full)
+    hot5 = dict(recs, personal=r("personal", 0.96, 0.49, now + 2.1 * D))
+    s3 = mod.plan(conf, hot5, {"on": "personal", "since": now - 5 * 3600}, now)
+    assert s3["on"] == "andy" and "5-hour" in s3["reason"], s3
+    # personal resets: its next reset is a week away, so it goes last; the hive's (the 19th) is first but full
+    after = {"hive": r("hive", 0.0, 0.95, now + 1.1 * D), "andy": r("andy", 0.1, 0.45, now + 2.9 * D),
+             "personal": r("personal", 0.0, 0.0, now + 9.1 * D)}
+    s4 = mod.plan(conf, after, {"on": "personal", "since": now - 3 * D}, now)
+    assert s4["order"] == ["hive", "andy", "personal"] and s4["on"] == "andy", s4
+    # an account with no reading keeps its place after the others
+    gone = dict(recs, hive={"id": "hive", "checked_at": 100.0, "error": "401 revoked"})
+    assert mod.ranked(sw, gone) == ["personal", "andy", "hive"], mod.ranked(sw, gone)
+    print("PASSED: soonest_reset: weekly resets order the accounts; the 5-hour window gates; a move back waits "
+          "min_stay_seconds, a move off a full account doesn't; no reading keeps its place last")
+
+
 if __name__ == "__main__":
     main()
     switching()
     pausing()
     three_accounts()
     accounts_set_up_and_limits()
+    soonest_reset()
