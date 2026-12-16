@@ -35,6 +35,12 @@ kind "reviewer" every 30 s: "reviewing" (the task and since when) while a review
 "problem" after a run that timed out, couldn't start, gave no verdict or a verdict without a review (the output's last error line, else its last line,
 cut to 200 characters; "its model account hit a usage limit: <the line>" when the output says so), cleared by the next
 run that gives one. The Floor then shows the reviewer as unable to run, and tells the operators once.
+
+A Codex reviewer's beacon also carries "usage": its ChatGPT login's usage limits as Codex reports them (the 5-hour
+and weekly windows, percent used and reset time, credits, plan), read every "usage_seconds" (default 600) by asking
+`codex app-server` for account/rateLimits/read under the reviewer's own login: it costs no model call, and no login
+leaves the reviewer's user. "usage_probe" in the config is the command to ask (default: the review command's own
+codex, when its first word is codex; false: none). The Floor shows these accounts beside the Claude ones.
 """
 import importlib.util
 import json
@@ -59,6 +65,85 @@ LIMIT_SIGNS = ("out of credits", "session limit", "usage limit", "rate limit", "
 # review above is complete and final. VERDICT: passed") because a background monitor woke the session after its review,
 # and `claude -p` keeps only the last message.
 MIN_REVIEW = 400
+
+
+USAGE_SECONDS = 600
+
+
+def usage_probe_cmd(c: dict) -> list[str] | None:
+    """The command whose app-server tells this reviewer's usage limits: config's "usage_probe", else the review
+    command's codex; None for a reviewer that isn't Codex."""
+    p = c.get("usage_probe")
+    if p is False:
+        return None
+    if isinstance(p, list) and p:
+        return [str(x) for x in p]
+    cmd = c.get("review_cmd") or []
+    return [cmd[0], "app-server"] if cmd and Path(str(cmd[0])).name == "codex" else None
+
+
+def codex_usage(cmd: list[str], timeout: float = 60) -> dict:
+    """Ask a Codex app-server for its login's rate limits (account/rateLimits/read; no model call). Returns the
+    beacon's "usage": {read_at, plan, windows: [{mins, used, resets_at}], credits, reached, spend_control} or
+    {read_at, error}."""
+    import queue
+    import threading
+    now = time.time()
+    msgs = [{"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "hive-reviewer-usage", "version": "1"}}},
+            {"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"}]
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                             cwd=os.environ.get("HOME") or "/")
+    except OSError as e:
+        return {"read_at": now, "error": f"can't run {cmd[0]}: {e}"[:200]}
+    try:
+        p.stdin.write("".join(json.dumps(m) + "\n" for m in msgs))
+        p.stdin.flush()
+        lines = queue.Queue()
+        threading.Thread(target=lambda: [lines.put(x) for x in iter(p.stdout.readline, "")] + [lines.put(None)],
+                         daemon=True).start()
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                line = lines.get(timeout=max(0.01, end - time.time()))
+            except queue.Empty:
+                break
+            if line is None:
+                break
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if m.get("id") != 2:
+                continue
+            if m.get("error"):
+                return {"read_at": now, "error": str((m["error"] or {}).get("message") or m["error"])[:200]}
+            rl = (m.get("result") or {}).get("rateLimits") or {}
+            wins = [{"mins": w.get("windowDurationMins"), "used": w.get("usedPercent"), "resets_at": w.get("resetsAt")}
+                    for w in (rl.get("primary"), rl.get("secondary")) if isinstance(w, dict)]
+            cr = rl.get("credits") or {}
+            return {"read_at": now, "plan": rl.get("planType"), "windows": wins,
+                    "credits": {"has": cr.get("hasCredits"), "unlimited": cr.get("unlimited"), "balance": cr.get("balance")},
+                    "reached": rl.get("rateLimitReachedType"), "spend_control": rl.get("spendControlReached")}
+        return {"read_at": now, "error": f"no answer from {Path(cmd[0]).name} app-server in {int(timeout)} s"}
+    except (OSError, ValueError) as e:
+        return {"read_at": now, "error": f"{type(e).__name__}: {e}"[:200]}
+    finally:
+        try:
+            p.kill()
+            p.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def usage_loop(cmd: list[str], doing: dict, every: int, log) -> None:
+    """Keep doing["usage"] current, for the beacon."""
+    while True:
+        u = codex_usage(cmd)
+        if u.get("error") and not (doing.get("usage") or {}).get("error"):
+            log(f"usage probe: {u['error']}")
+        doing["usage"] = u
+        time.sleep(every)
 
 
 def thin_review(out: str) -> bool:
@@ -201,7 +286,12 @@ def main():
     tried = {}   # result event -> when last tried without a verdict
     again = {}   # (task, its revision) -> whether its review was assigned to this reviewer again since its own review
     doing = {"reviewing": None, "problem": None}   # for the beacon
-    mod.start_beacon(c, kind="reviewer", extra=lambda: dict(doing))
+    probe = usage_probe_cmd(c)
+    if probe:   # a Codex reviewer: its login's usage limits, for the Floor
+        import threading
+        threading.Thread(target=usage_loop, args=(probe, doing, int(c.get("usage_seconds", USAGE_SECONDS)), mod.log),
+                         daemon=True, name="usage").start()
+    mod.start_beacon(c, kind="reviewer", extra=lambda: {k: v for k, v in doing.items() if v is not None or k != "usage"})
     mod.log(f"reviewer runner up as {h.actor}")
     while True:
         try:
