@@ -224,6 +224,38 @@ def reviewer_clone(h, repo):
     return clone
 
 
+# What fails a result, for every reviewer the runner starts (v0.5.92). Why: on the proto-hive, 12-09..15, six tasks
+# took 40 of 76 verdicts, one reviewer sending a task back seven times, each time on a point it hadn't raised before
+# (an extra line in a file, a test flag, the wording of a count), and failing results on evidence it couldn't read.
+VERDICT_RULES = (
+    "What fails a result, and nothing else: an Acceptance item or \"Useless if\" line of the order, as the answers and "
+    "notes below left it, not met; a stop-line of the order broken; or wrong work (a defect, a wrong number, a claim "
+    "the evidence doesn't hold up). Anything else (wording, an extra file, style, a better way, a cheap extra run) goes "
+    "under a \"Notes (not failing)\" heading and doesn't change the verdict. List every finding in this one review: "
+    "the worker fixes them all at once, so look at everything now. VERDICT: needs_information only when you tried and "
+    "can't judge an item that decides the verdict: say exactly what (the path and the error you got, or the question).")
+EARLIER_MAX = 3            # earlier reviews shown, the latest ones
+EARLIER_CHARS = 5000       # of each
+
+
+def earlier_reviews(h, evs, current):
+    """The task's latest earlier reviews (of other results than the current one), newest last, each cut to
+    EARLIER_CHARS: [heading, text, ...]."""
+    out = []
+    recs = [e for e in evs if e.get("type") == "review.recorded" and (e.get("data") or {}).get("result_event") != current]
+    for e in recs[-EARLIER_MAX:]:
+        pin = next((r.get("pin") for r in e.get("refs") or [] if r.get("rel") == "review"), None)
+        try:
+            text = h.read_pin(pin) if pin else ""
+        except Exception:
+            text = "(couldn't be read)"
+        if len(text) > EARLIER_CHARS:
+            text = text[:EARLIER_CHARS] + "\n[... cut]"
+        out += ["", f"### {(e.get('data') or {}).get('verdict', '?')}, by {(e.get('actor') or {}).get('id', '')}, "
+                    f"{str(e.get('recorded_at', ''))[:16]}", text]
+    return out
+
+
 def kickoff(h, t):
     """What the reviewer gets: the order, the questions and answers that changed it, the result, and where the code is."""
     cr = t["current_result"]
@@ -232,6 +264,7 @@ def kickoff(h, t):
              "matters; don't trust the report's claims, and don't fix anything. If the report has a Self-check section, "
              "check its rows against the order and the evidence: a row marked done whose evidence doesn't hold, or "
              "an order item it skips, is a finding. Write your findings with evidence, then end with one line: VERDICT: passed, VERDICT: failed, or VERDICT: needs_information.", "",
+             VERDICT_RULES, "",
              "## Order", h.read_pin(t.get("order")), "", f"## Result (by {cr.get('author')})", h.read_pin(cr.get("pin"))]
     refs, evs = {}, []
     try:
@@ -250,6 +283,12 @@ def kickoff(h, t):
             if (e.get("type"), r.get("rel")) in (("task.blocked", "question"), ("task.answered", "answer")):
                 who = "Question (worker)" if r["rel"] == "question" else "Answer (" + (e.get("actor") or {}).get("id", "") + ")"
                 qa += ["", f"### {who}, {str(e.get('recorded_at', ''))[:16]}", h.read_pin(r.get("pin"))]
+    earlier = earlier_reviews(h, evs, cr.get("event_id"))
+    if earlier:
+        lines += ["", "## Earlier reviews of this task",
+                  "What the worker was asked to fix. Check each of their failing findings against this result. A "
+                  "finding none of them raised fails this result only if it is one of the failures above, never "
+                  "because it is new; an answer or note after an earlier review can settle one of its findings."] + earlier
     if qa:
         lines += ["", "## Questions, answers and notes during the task",
                   "An answer or a note from whoever assigned the task can change the order: where they differ, the "
