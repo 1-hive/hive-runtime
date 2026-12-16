@@ -820,13 +820,175 @@ def clean_cost(cost):
     return out or None
 
 
+# ---- what a long-lived bot's work on a task cost (v0.5.91) ------------------------------------------------------------
+# A bot's model calls carry no task: Iter's and OpenClaw's own logs say when each call was made and what it used,
+# and the record says when the bot worked on which task. A task's cost since the bot's previous cost report on it is
+# the calls made while it worked on that task, a call made while it worked on n tasks counted 1/n to each; calls
+# outside any task's work (chat between tasks, its own loop) count nowhere. An estimate, like every harness's count:
+# chat or the bot's own loop during a task's work is counted to the task.
+WORK_STARTS = ("task.accepted", "task.restarted", "task.answered", "task.unblocked")
+WORK_STOPS = ("task.result_posted", "task.blocked", "task.closed", "task.cancelled", "task.reassigned")
+COST_ACTIONS = ("progress", "checkpoint", "result")
+
+
+def work_spans(events, actor, now):
+    """[(start, end)] when `actor` worked on the task, from its events: from its accept (and each restart, answer,
+    unblock, or review sent back) to its next result, question, close or hand-over; an open one ends now."""
+    spans, start, mine = [], None, False
+    for e in events:
+        typ, at = e.get("type"), _epoch(e["recorded_at"])
+        if typ == "task.accepted":
+            mine = (e.get("actor") or {}).get("id") == actor
+        if not mine:
+            continue
+        sent_back = typ == "review.recorded" and (e.get("data") or {}).get("verdict") != "passed"
+        if (typ in WORK_STARTS or sent_back) and start is None:
+            start = at
+        elif typ in WORK_STOPS and start is not None:
+            spans.append((start, at))
+            start = None
+        if typ == "task.reassigned":
+            mine = False
+    if start is not None:
+        spans.append((start, now))
+    return spans
+
+
+def usage_sources(h):
+    """Where the bot's model calls are logged: config "usage" (a list of paths), else Iter's usage log
+    (.runtime/usage.jsonl in the agent's folder, USAGE_LOG in Iter) when it exists, else the OpenClaw session
+    databases its beacon reads. Never both: an Iter bot behind an OpenClaw gateway would be counted twice."""
+    if h.c.get("usage") is not None:
+        return [Path(p) for p in h.c["usage"]]
+    log = ROOT / ".runtime" / "usage.jsonl"
+    if log.is_file():
+        return [log]
+    b = h.c.get("beacon") or {}
+    return [Path(p) for p in [b.get("openclaw_db")] + list(b.get("watch") or []) if p and str(p).endswith(".sqlite")]
+
+
+def usage_rows(paths, lo, hi):
+    """(time, tokens, usd_micros or None) for each model call logged in (lo, hi]."""
+    for p in paths:
+        if str(p).endswith(".sqlite"):
+            yield from openclaw_usage(p, lo, hi)
+            continue
+        for f in (Path(str(p) + ".1"), Path(p)):
+            try:
+                lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                try:
+                    r = json.loads(line)
+                    at, tokens = float(r["at"]), int(r.get("total") or 0)
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if lo < at <= hi and tokens > 0:
+                    usd = r.get("usd")
+                    yield at, tokens, (int(round(usd * 1e6)) if isinstance(usd, (int, float)) and usd >= 0 else None)
+
+
+def openclaw_usage(db, lo, hi):
+    """(time, tokens, usd_micros or None) per assistant message in an OpenClaw agent's session database: its
+    usage's input + output + cacheRead + cacheWrite (else totalTokens), and cost.total, OpenClaw's own list-price
+    figure. Read-only; nothing when it can't be read."""
+    import sqlite3
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        newest = con.execute("select max(created_at) from transcript_events").fetchone()[0]
+        scale = 1000 if isinstance(newest, (int, float)) and newest > 1e11 else 1
+        rows = con.execute("select created_at, event_json, event_zstd from transcript_events where created_at > ? "
+                           "and created_at <= ?", (lo * scale, hi * scale)).fetchall()
+        con.close()
+    except Exception:
+        return
+    for ca, ej, blob in rows:
+        if ej is None and blob:
+            try:
+                ej = subprocess.run(["zstd", "-dcq"], input=blob, capture_output=True, check=True,
+                                    timeout=30).stdout.decode("utf-8", "replace")
+            except (OSError, subprocess.SubprocessError):
+                continue
+        if not ej or '"usage"' not in ej:
+            continue
+        try:
+            m = json.loads(ej).get("message") or {}
+        except ValueError:
+            continue
+        u = m.get("usage") if m.get("role") == "assistant" else None
+        if not isinstance(u, dict):
+            continue
+        n = lambda k: u.get(k) if isinstance(u.get(k), (int, float)) and u.get(k) >= 0 else 0
+        tokens = int(n("input") + n("output") + n("cacheRead") + n("cacheWrite")) or int(n("totalTokens"))
+        total = (u.get("cost") or {}).get("total") if isinstance(u.get("cost"), dict) else None
+        usd = int(round(total * 1e6)) if isinstance(total, (int, float)) and total >= 0 else None
+        if tokens:
+            yield ca / scale, tokens, usd
+
+
+def bot_cost(h, st, t, now=None):
+    """(the record's ext.cost for the bot's work on task t since its previous cost report on it, the moment it
+    runs to): tokens of the calls made while it worked on t (1/n of a call made while it worked on n tasks),
+    wall-clock seconds it worked on t, and usd_micros only when every call counted carries one. (None, now) when
+    nothing says; never raises."""
+    now = time.time() if now is None else now
+    try:
+        sources = [p for p in usage_sources(h) if Path(p).exists() or Path(str(p) + ".1").exists()]
+        if not sources:
+            return None, now
+        tid = t["id"]
+        events = lambda i: json.loads(h.hive("task", i)).get("events") or []
+        spans = {tid: work_spans(events(tid), h.actor, now)}
+        if not spans[tid]:
+            return None, now
+        lo = max(_load(TASKS / f"{tid}.json", {}).get("cost_at") or 0, spans[tid][0][0])
+        for o in st["tasks"].values():
+            if o["id"] != tid and o.get("owner") == h.actor and o.get("last_activity") \
+                    and _epoch(o["last_activity"]) > lo:
+                spans[o["id"]] = work_spans(events(o["id"]), h.actor, now)
+        inside = lambda at, sp: any(a < at <= b for a, b in sp)
+        tokens, usd, all_usd = 0.0, 0.0, True
+        for at, tk, us in usage_rows(sources, lo, now):
+            if not inside(at, spans[tid]):
+                continue
+            share = 1 / sum(1 for sp in spans.values() if inside(at, sp))
+            tokens += tk * share
+            if us is None:
+                all_usd = False
+            else:
+                usd += us * share
+        wall = sum(max(0, min(b, now) - max(a, lo)) for a, b in spans[tid])
+        cost = {"tokens": int(round(tokens)), "wall_clock_seconds": int(wall)}
+        if all_usd and tokens:
+            cost["usd_micros"] = int(round(usd))
+        return (cost if cost["tokens"] or cost["wall_clock_seconds"] else None), now
+    except Exception as e:
+        log(f"cost of {t.get('id')}: not measured ({str(e)[-200:]})")
+        return None, now
+
+
+def _cost_reported(tid, at):
+    f = TASKS / f"{tid}.json"
+    d = _load(f, {})
+    d["cost_at"] = at
+    _save(f, d)
+
+
 def do(h, req):
     """One queued action. Returns the line the agent sees. req["cost"], when given (the reviewer runner's measure of
-    its review command), goes on the record as the event's ext.cost."""
+    its review command), goes on the record as the event's ext.cost; else a bot's report or result gets the cost of
+    its model calls on the task from its own logs (bot_cost)."""
     st = h.state()
     action, text = req["action"], (req.get("text") or "").strip()
     model, text = action_model(h, req, text)
     cost = req.get("cost")
+    cost_at = None
+    if cost is None and action in COST_ACTIONS and h.c.get("cost", True):
+        try:
+            cost, cost_at = bot_cost(h, st, find_task(h, st, req.get("task", "")))
+        except Failed:
+            cost = None
     if action == "propose":
         return propose(h, st, text, (req.get("extra") or "").strip())
     t = find_task(h, st, req.get("task", ""))
@@ -846,6 +1008,8 @@ def do(h, req):
         if not text:
             raise Failed("a report needs text")
         e = h.emit("task.reported", tid, {"kind": action}, [("report", h.report(t, action, text))], model=model, cost=cost)
+        if cost_at and cost:
+            _cost_reported(tid, cost_at)
         return f"{action} report on {tid} at position {e['position']}"
     if action == "block":
         needs = req.get("extra") or "decision"
@@ -883,6 +1047,8 @@ def do(h, req):
         e = h.emit("task.result_posted", tid, None, [("result", h.report(t, "result", text))] + refs,
                    cause=h.last_event(tid, "review.recorded", "task.answered", "task.assigned", "task.reassigned"),
                    model=model, cost=cost)
+        if cost_at and cost:
+            _cost_reported(tid, cost_at)
         _mark(tid, "result_at")
         return f"result posted on {tid} at position {e['position']}; a reviewer will look at it"
     if action == "review":
