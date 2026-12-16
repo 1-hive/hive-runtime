@@ -916,6 +916,24 @@ def usage_rows(paths, lo, hi):
                     yield at, tokens, (int(round(usd * 1e6)) if isinstance(usd, (int, float)) and usd >= 0 else None)
 
 
+USAGE_SLACK = 6 * 3600     # seconds: events are appended in time order, give or take this
+
+
+def _first_rowid_after(con, at, top):
+    """The first rowid whose event was made after `at`, by binary search on rowid (events are appended in time
+    order): a few dozen indexed reads instead of a scan of the whole table (2 GB on pop-os, 30 s cold on vm2)."""
+    lo, hi = 0, top + 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        r = con.execute("select created_at from transcript_events where rowid >= ? order by rowid limit 1",
+                        (mid,)).fetchone()
+        if r is None or r[0] > at:
+            hi = mid
+        else:
+            lo = mid + 1
+    return max(0, lo - 1)
+
+
 def openclaw_usage(db, lo, hi):
     """(time, tokens, usd_micros or None) per assistant message in an OpenClaw agent's session database: its
     usage's input + output + cacheRead + cacheWrite (else totalTokens), and cost.total, OpenClaw's own list-price
@@ -923,10 +941,11 @@ def openclaw_usage(db, lo, hi):
     import sqlite3
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
-        newest = con.execute("select max(created_at) from transcript_events").fetchone()[0]
-        scale = 1000 if isinstance(newest, (int, float)) and newest > 1e11 else 1
-        rows = con.execute("select created_at, event_json, event_zstd from transcript_events where created_at > ? "
-                           "and created_at <= ?", (lo * scale, hi * scale)).fetchall()
+        last = con.execute("select rowid, created_at from transcript_events order by rowid desc limit 1").fetchone()
+        scale = 1000 if last and isinstance(last[1], (int, float)) and last[1] > 1e11 else 1
+        start = _first_rowid_after(con, (lo - USAGE_SLACK) * scale, last[0] if last else 0)
+        rows = con.execute("select created_at, event_json, event_zstd from transcript_events where rowid >= ? and "
+                           "created_at > ? and created_at <= ?", (start, lo * scale, hi * scale)).fetchall()
         con.close()
     except Exception:
         return
