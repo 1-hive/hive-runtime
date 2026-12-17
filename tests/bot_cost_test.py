@@ -225,4 +225,30 @@ e = ch.Hive.emit(OldRecord(), "task.reported", "t1", {"kind": "progress"}, cost=
 check("a record before A9: posted with the cost, without its api part",
       e == {"position": 9} and sent[-1]["ext"]["cost"] == {"tokens": 5} and len(sent) == 2, sent)
 
+# experiment spend ledgers (config "api_ledgers"): API spend the bot's own code made with an API key; every run
+# finished since the bot's previous cost report on any task goes on its next one; copies of a ledger count once
+def utc(s):
+    return datetime.datetime.fromtimestamp(B + s, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+L = T / "exp"
+(L / "snap").mkdir(parents=True)
+runs = [{"run": "old", "utc": utc(-500), "usd": 9.0, "tokens": {"gpt-4o-mini": [900, 9]}},        # before the window
+        {"run": "A_s0", "utc": utc(300), "usd": 2.0, "tokens": {"gpt-4o-mini": [1000, 100], "emb": [50, 0]}},
+        {"run": "A_s1", "utc": utc(1200), "usd": 1.5, "tokens": {"gpt-4o-mini": [700, 30]}}]   # while t1 waits review
+(L / "spend_ledger.json").write_text(json.dumps({"total_usd": 12.5, "runs": runs}))
+(L / "snap" / "spend_ledger_snapshot.json").write_text(json.dumps({"runs": runs[:2]}))          # a copy: once
+(L / "ledger.json").write_text(json.dumps({"runs": [{"run": "test", "utc": utc(400), "usd": 99, "tokens": {"m": [1, 1]}}]}))
+ch._save(ch.TASKS / "t1.json", {})
+(ch.RUN / "ledger-at.json").unlink(missing_ok=True)
+hl = FakeHive({"usage": [], "api_ledgers": [str(L / "**" / "spend_ledger*.json")]})
+c10, at10 = ch.bot_cost(hl, STATE, t1, now=B + 1000)
+check("ledgers: runs in the window, a copy once, other files not", c10 == {"tokens": 1150, "wall_clock_seconds": 1000,
+      "usd_micros": 2_000_000, "api": {"tokens": 1150, "usd_micros": 2_000_000}}, c10)
+ch._cost_reported("t1", at10)
+c11, _ = ch.bot_cost(hl, STATE, t1, now=B + 3000)
+check("ledgers: a run that finished after the task's result goes on the bot's next report",
+      c11["api"] == {"tokens": 730, "usd_micros": 1_500_000}, c11)
+ch._cost_reported("t2", B + 3000)
+c12, _ = ch.bot_cost(hl, STATE, t1, now=B + 3000)
+check("ledgers: counted once, whichever task took them", c12 is None or c12.get("api", {}).get("tokens", 0) == 0, c12)
+
 print("PASSED: a bot's cost on a task from its own model-call logs, split where tasks overlap, and its API part")

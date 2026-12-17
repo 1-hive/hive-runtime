@@ -888,6 +888,35 @@ def work_spans(events, actor, now):
     return spans
 
 
+def ledger_rows(patterns, lo, hi):
+    """(time, tokens, usd_micros) per run in experiment spend ledgers (config "api_ledgers": paths or globs), runs
+    finished in (lo, hi]: API calls an agent's own code makes with an API key, outside its harness (proto-hive's
+    omega-collapse harness: {"runs": [{"run", "utc": "YYYY-MM-DD HH:MM:SS", "usd", "tokens": {model: [in, out]}}]},
+    usd from the API's list prices, which an API key pays). A run found in several files (copies, snapshots) counts
+    once."""
+    import glob as _glob
+    seen = set()
+    for pat in patterns:
+        for f in sorted(_glob.glob(os.path.expanduser(str(pat)), recursive=True)):
+            try:
+                runs = json.loads(Path(f).read_text()).get("runs") or []
+            except (OSError, ValueError, AttributeError):
+                continue
+            for r in runs:
+                try:
+                    at = datetime.datetime.strptime(str(r["utc"])[:19], "%Y-%m-%d %H:%M:%S") \
+                        .replace(tzinfo=datetime.timezone.utc).timestamp()
+                    usd = float(r.get("usd") or 0)
+                    tokens = sum(int(x) for v in (r.get("tokens") or {}).values() for x in (v if isinstance(v, list) else [v]))
+                except (KeyError, ValueError, TypeError):
+                    continue
+                key = (r.get("run"), r["utc"], round(usd, 6))
+                if key in seen or not lo < at <= hi or (tokens <= 0 and usd <= 0):
+                    continue
+                seen.add(key)
+                yield at, tokens, int(round(usd * 1e6))
+
+
 def usage_sources(h):
     """Where the bot's model calls are logged: config "usage" (a list of paths), else Iter's usage log
     (.runtime/usage.jsonl in the agent's folder, USAGE_LOG in Iter) when it exists, else the OpenClaw session
@@ -1028,12 +1057,14 @@ def bot_cost(h, st, t, now=None):
     runs to): tokens of the calls made while it worked on t (1/n of a call made while it worked on n tasks),
     wall-clock seconds it worked on t, usd_micros only when every call counted carries one, and record A9's `api`:
     {tokens} of those calls whose provider bills per token through an API key (api_providers), with usd_micros when
-    each of them carries a price; left out when a call doesn't name its provider. (None, now) when nothing says;
-    never raises."""
+    each of them carries a price; left out when a call doesn't name its provider. Plus the runs in the bot's
+    experiment spend ledgers (config "api_ledgers", ledger_rows) finished since its previous cost report on any
+    task: API spend its own code made with an API key. (None, now) when nothing says; never raises."""
     now = time.time() if now is None else now
     try:
         sources = [p for p in usage_sources(h) if Path(p).exists() or Path(str(p) + ".1").exists()]
-        if not sources:
+        ledgers = list(h.c.get("api_ledgers") or [])
+        if not sources and not ledgers:
             return None, now
         tid = t["id"]
         events = lambda i: json.loads(h.hive("task", i)).get("events") or []
@@ -1067,6 +1098,14 @@ def bot_cost(h, st, t, now=None):
                     api_usd += us * share
                 else:
                     api_priced = False
+        if ledgers:
+            # an experiment's API spend (always API, priced): every run finished since the bot's previous cost report
+            # on any task goes on this one, so none is lost when a queue outlives the task that started it
+            for at, tk, us in ledger_rows(ledgers, _load(RUN / "ledger-at.json", {}).get("at") or lo, now):
+                tokens += tk
+                usd += us
+                api_tokens += tk
+                api_usd += us
         wall = sum(max(0, min(b, now) - max(a, lo)) for a, b in spans[tid])
         cost = {"tokens": int(round(tokens)), "wall_clock_seconds": int(wall)}
         if all_usd and tokens:
@@ -1086,6 +1125,7 @@ def _cost_reported(tid, at):
     d = _load(f, {})
     d["cost_at"] = at
     _save(f, d)
+    _save(RUN / "ledger-at.json", {"at": at, "task": tid})     # experiment ledgers: counted up to here, on any task
 
 
 def do(h, req):
