@@ -49,9 +49,9 @@ EVENTS = {
     "t3": [ev("task.accepted", 0, "worker.other")],
 }
 STATE = {"tasks": {
-    "t1": {"id": "t1", "owner": "worker.bot", "status": "in_progress", "last_activity": iso(2000)},
-    "t2": {"id": "t2", "owner": "worker.bot", "status": "done", "last_activity": iso(1600)},
-    "t3": {"id": "t3", "owner": "worker.other", "status": "in_progress", "last_activity": iso(2900)},
+    "t1": {"id": "t1", "owner": "worker.bot", "status": "in_progress", "last_activity": {"at": iso(2000), "position": 1}},
+    "t2": {"id": "t2", "owner": "worker.bot", "status": "done", "last_activity": {"at": iso(1600), "position": 1}},
+    "t3": {"id": "t3", "owner": "worker.other", "status": "in_progress", "last_activity": {"at": iso(2900), "position": 1}},
 }}
 
 

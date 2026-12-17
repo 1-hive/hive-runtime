@@ -990,8 +990,8 @@ def bot_cost(h, st, t, now=None):
             return None, now
         lo = max(_load(TASKS / f"{tid}.json", {}).get("cost_at") or 0, spans[tid][0][0])
         for o in st["tasks"].values():
-            if o["id"] != tid and o.get("owner") == h.actor and o.get("last_activity") \
-                    and _epoch(o["last_activity"]) > lo:
+            last = (o.get("last_activity") or {}).get("at")     # the record's {"at": ..., "position": ...}
+            if o["id"] != tid and o.get("owner") == h.actor and last and _epoch(last) > lo:
                 spans[o["id"]] = work_spans(events(o["id"]), h.actor, now)
         inside = lambda at, sp: any(a < at <= b for a, b in sp)
         tokens, usd, all_usd = 0.0, 0.0, True
