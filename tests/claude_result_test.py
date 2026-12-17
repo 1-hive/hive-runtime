@@ -57,6 +57,21 @@ assert (rc, model) == (3, None), (rc, model)
 # A reply that only mentions a limit is not one.
 assert run_result(stream(said("claude-opus-5-5"), result("The usage limit is 5 per day.")))[0] == 0
 
+# The cost file (record A9): its api part from the init line's apiKeySource; none without an init line.
+def run_cost(raw: str) -> dict:
+    with tempfile.TemporaryDirectory() as d:
+        f, c = Path(d, "raw"), Path(d, "cost")
+        f.write_text(raw)
+        subprocess.run(["python3", str(RESULT), str(f), "--cost-file", str(c)], capture_output=True, text=True)
+        return json.loads(c.read_text())
+usage = {"type": "result", "subtype": "success", "is_error": False, "result": "ok", "total_cost_usd": 0.5,
+         "usage": {"input_tokens": 10, "output_tokens": 5}}
+assert run_cost(stream({**init(), "apiKeySource": "none"}, usage)) == {"tokens": 15, "usd_micros": 500000,
+                                                                      "api": {"tokens": 0}}
+assert run_cost(stream({**init(), "apiKeySource": "ANTHROPIC_API_KEY"}, usage))["api"] == {"tokens": 15,
+                                                                                          "usd_micros": 500000}
+assert "api" not in run_cost(stream(init(), usage))
+
 # claude-failover.sh with a fake claude: account 1 limited, account 2 answers on Sonnet; the model file says so.
 with tempfile.TemporaryDirectory() as d:
     d = Path(d)

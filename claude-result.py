@@ -11,7 +11,9 @@ turn that moved to a fallback model names the one that answered. Nothing is writ
 
 --cost-file: write the call's cost there as JSON, for the record's ext.cost (hive_cost.py): {"tokens": input + output
 + cache creation + cache reads of every model the call used, "usd_micros": Claude Code's own total_cost_usd} from the
-stream's result. Nothing is written when there is no result.
+stream's result; and "api" (record A9), the part of it billed through an API key: all of it when the session's init
+line says it ran on one (apiKeySource other than "none"), else tokens 0; left out when there's no init line (plain
+json output). Nothing is written when there is no result.
 
 Exit 3 when the call ended in an API error that belongs to the account (a usage or spend limit, HTTP 401/402/429),
 so claude-failover.sh can move to the next account; otherwise 0.
@@ -70,9 +72,16 @@ def main() -> int:
     if cost_file:
         try:   # never the reply's failure
             sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "task-tools"))
-            from hive_cost import result_cost
+            from hive_cost import api_source, result_cost, with_api
+            rows = []
+            for line in raw.splitlines():
+                if '"init"' in line and '"apiKeySource"' in line:
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        pass
             with open(cost_file, "w", encoding="utf-8") as f:
-                f.write(json.dumps(result_cost(r)) + "\n")
+                f.write(json.dumps(with_api(result_cost(r), api_source(rows))) + "\n")
         except Exception:
             pass
     if model_file and model and not r.get("is_error"):

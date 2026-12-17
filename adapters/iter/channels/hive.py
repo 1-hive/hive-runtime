@@ -308,20 +308,23 @@ class Hive:
         for rel, pin in refs:
             tail += ["--ref", f"{rel}={pin}"]
         cost = clean_cost(cost)
-        if cost:
-            with_cost = {**(data or {}), "ext": {**((data or {}).get("ext") or {}), "cost": cost}}
+        tries = ([cost, {k: v for k, v in cost.items() if k != "api"}] if "api" in cost else [cost]) if cost else []
+        out = None
+        for c in tries:     # a profile before record A9 refuses the api part: the cost without it
+            with_cost = {**(data or {}), "ext": {**((data or {}).get("ext") or {}), "cost": c}}
             try:
                 out = self.hive(*args, "--data", json.dumps(with_cost), *tail)
+                break
             except Failed as e:
                 if "SCHEMA_INVALID" not in str(e) or "ext" not in str(e):
                     raise
-                log(f"the record refused ext.cost on {etype} {task}: {str(e)[-200:]}; posting without it")
-                out = None
-            if out is not None:
-                try:
-                    return json.loads(out)
-                except ValueError:
-                    raise Failed(out.strip()[-400:])
+                log(f"the record refused ext.cost{'.api' if 'api' in c else ''} on {etype} {task}: {str(e)[-200:]}; "
+                    f"posting without it")
+        if out is not None:
+            try:
+                return json.loads(out)
+            except ValueError:
+                raise Failed(out.strip()[-400:])
         if data is not None:
             args += ["--data", json.dumps(data)]
         out = self.hive(*args, *tail)
@@ -838,12 +841,16 @@ def openclaw_model(db, at, window=1800):
 
 
 def clean_cost(cost):
-    """The record's ext.cost from what a caller gives: only its three non-negative integer fields; None when empty."""
+    """The record's ext.cost from what a caller gives: only its three non-negative integer fields, and record A9's
+    `api` {tokens, usd_micros?} when well formed; None when empty."""
     if not isinstance(cost, dict):
         return None
-    out = {k: int(v) for k, v in cost.items()
-           if k in ("usd_micros", "tokens", "wall_clock_seconds") and isinstance(v, (int, float)) and not isinstance(v, bool)
-           and v >= 0}
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+    out = {k: int(v) for k, v in cost.items() if k in ("usd_micros", "tokens", "wall_clock_seconds") and num(v)}
+    api = cost.get("api")
+    if out and isinstance(api, dict) and num(api.get("tokens")):
+        out["api"] = {"tokens": int(api["tokens"]), **({"usd_micros": int(api["usd_micros"])}
+                                                         if num(api.get("usd_micros")) else {})}
     return out or None
 
 
@@ -881,6 +888,35 @@ def work_spans(events, actor, now):
     return spans
 
 
+def ledger_rows(patterns, lo, hi):
+    """(time, tokens, usd_micros) per run in experiment spend ledgers (config "api_ledgers": paths or globs), runs
+    finished in (lo, hi]: API calls an agent's own code makes with an API key, outside its harness (proto-hive's
+    omega-collapse harness: {"runs": [{"run", "utc": "YYYY-MM-DD HH:MM:SS", "usd", "tokens": {model: [in, out]}}]},
+    usd from the API's list prices, which an API key pays). A run found in several files (copies, snapshots) counts
+    once."""
+    import glob as _glob
+    seen = set()
+    for pat in patterns:
+        for f in sorted(_glob.glob(os.path.expanduser(str(pat)), recursive=True)):
+            try:
+                runs = json.loads(Path(f).read_text()).get("runs") or []
+            except (OSError, ValueError, AttributeError):
+                continue
+            for r in runs:
+                try:
+                    at = datetime.datetime.strptime(str(r["utc"])[:19], "%Y-%m-%d %H:%M:%S") \
+                        .replace(tzinfo=datetime.timezone.utc).timestamp()
+                    usd = float(r.get("usd") or 0)
+                    tokens = sum(int(x) for v in (r.get("tokens") or {}).values() for x in (v if isinstance(v, list) else [v]))
+                except (KeyError, ValueError, TypeError):
+                    continue
+                key = (r.get("run"), r["utc"], round(usd, 6))
+                if key in seen or not lo < at <= hi or (tokens <= 0 and usd <= 0):
+                    continue
+                seen.add(key)
+                yield at, tokens, int(round(usd * 1e6))
+
+
 def usage_sources(h):
     """Where the bot's model calls are logged: config "usage" (a list of paths), else Iter's usage log
     (.runtime/usage.jsonl in the agent's folder, USAGE_LOG in Iter) when it exists, else the OpenClaw session
@@ -894,8 +930,49 @@ def usage_sources(h):
     return [Path(p) for p in [b.get("openclaw_db")] + list(b.get("watch") or []) if p and str(p).endswith(".sqlite")]
 
 
+API_BY_NAME = ("openrouter", "singularitycompute")   # providers that only take an API key (also any name ending -api)
+
+
+def _local(url):
+    """Whether a provider's baseUrl is this machine or a private network (a local model: nothing billed)."""
+    host = re.sub(r"^[a-z]+://", "", str(url or "")).split("/")[0].split(":")[0].lower()
+    return host in ("localhost", "") or host.startswith(("127.", "10.", "192.168.", "169.254.")) \
+        or bool(re.match(r"172\.(1[6-9]|2\d|3[01])\.", host))
+
+
+def api_providers(h):
+    """The model providers whose calls are billed per token through an API key (record A9), not a subscription:
+    config "api_providers" (a list); else from the agent's OpenClaw config when the channel can read it (config
+    "openclaw_config", else the beacon's openclaw_auth.config): a provider with an api_key login, or with its own
+    apiKey and a baseUrl off this machine and private networks; plus, either way, providers that only take an API
+    key (API_BY_NAME, names ending -api). A subscription login (OAuth or a setup token) is not one."""
+    if h.c.get("api_providers") is not None:
+        return {str(x) for x in h.c["api_providers"]}
+    out = set(API_BY_NAME)
+    conf = h.c.get("openclaw_config") or ((h.c.get("beacon") or {}).get("openclaw_auth") or {}).get("config")
+    try:
+        c = json.loads(Path(conf).read_text()) if conf else {}
+    except (OSError, ValueError):
+        c = {}
+    for name, prof in (((c.get("auth") or {}).get("profiles")) or {}).items():
+        if isinstance(prof, dict) and str(prof.get("mode") or prof.get("type") or "").lower() in ("api_key", "apikey"):
+            out.add(prof.get("provider") or name.split(":")[0])
+    for name, prov in (((c.get("models") or {}).get("providers")) or {}).items():
+        if isinstance(prov, dict) and prov.get("apiKey") and prov.get("baseUrl") and not _local(prov["baseUrl"]):
+            out.add(name)
+    return out
+
+
+def is_api(provider, apis):
+    """True or False for a call's provider; None when the call doesn't say which provider served it."""
+    if not provider:
+        return None
+    return provider in apis or provider.endswith("-api")
+
+
 def usage_rows(paths, lo, hi):
-    """(time, tokens, usd_micros or None) for each model call logged in (lo, hi]."""
+    """(time, tokens, usd_micros or None, provider or None) for each model call logged in (lo, hi]. Iter's log names
+    the provider in its model ("anthropic/claude-opus-5-5", as the OpenClaw gateway served it) or in "provider"."""
     for p in paths:
         if str(p).endswith(".sqlite"):
             yield from openclaw_usage(p, lo, hi)
@@ -913,7 +990,9 @@ def usage_rows(paths, lo, hi):
                     continue
                 if lo < at <= hi and tokens > 0:
                     usd = r.get("usd")
-                    yield at, tokens, (int(round(usd * 1e6)) if isinstance(usd, (int, float)) and usd >= 0 else None)
+                    model = str(r.get("model") or "")
+                    yield at, tokens, (int(round(usd * 1e6)) if isinstance(usd, (int, float)) and usd >= 0 else None), \
+                        (r.get("provider") or (model.split("/")[0] if "/" in model else None))
 
 
 USAGE_SLACK = 6 * 3600     # seconds: events are appended in time order, give or take this
@@ -935,7 +1014,7 @@ def _first_rowid_after(con, at, top):
 
 
 def openclaw_usage(db, lo, hi):
-    """(time, tokens, usd_micros or None) per assistant message in an OpenClaw agent's session database: its
+    """(time, tokens, usd_micros or None, provider) per assistant message in an OpenClaw agent's session database: its
     usage's input + output + cacheRead + cacheWrite (else totalTokens), and cost.total, OpenClaw's own list-price
     figure. Read-only; nothing when it can't be read."""
     import sqlite3
@@ -970,18 +1049,22 @@ def openclaw_usage(db, lo, hi):
         total = (u.get("cost") or {}).get("total") if isinstance(u.get("cost"), dict) else None
         usd = int(round(total * 1e6)) if isinstance(total, (int, float)) and total >= 0 else None
         if tokens:
-            yield ca / scale, tokens, usd
+            yield ca / scale, tokens, usd, m.get("provider")
 
 
 def bot_cost(h, st, t, now=None):
     """(the record's ext.cost for the bot's work on task t since its previous cost report on it, the moment it
     runs to): tokens of the calls made while it worked on t (1/n of a call made while it worked on n tasks),
-    wall-clock seconds it worked on t, and usd_micros only when every call counted carries one. (None, now) when
-    nothing says; never raises."""
+    wall-clock seconds it worked on t, usd_micros only when every call counted carries one, and record A9's `api`:
+    {tokens} of those calls whose provider bills per token through an API key (api_providers), with usd_micros when
+    each of them carries a price; left out when a call doesn't name its provider. Plus the runs in the bot's
+    experiment spend ledgers (config "api_ledgers", ledger_rows) finished since its previous cost report on any
+    task: API spend its own code made with an API key. (None, now) when nothing says; never raises."""
     now = time.time() if now is None else now
     try:
         sources = [p for p in usage_sources(h) if Path(p).exists() or Path(str(p) + ".1").exists()]
-        if not sources:
+        ledgers = list(h.c.get("api_ledgers") or [])
+        if not sources and not ledgers:
             return None, now
         tid = t["id"]
         events = lambda i: json.loads(h.hive("task", i)).get("events") or []
@@ -994,8 +1077,10 @@ def bot_cost(h, st, t, now=None):
             if o["id"] != tid and o.get("owner") == h.actor and last and _epoch(last) > lo:
                 spans[o["id"]] = work_spans(events(o["id"]), h.actor, now)
         inside = lambda at, sp: any(a < at <= b for a, b in sp)
+        apis = api_providers(h)
         tokens, usd, all_usd = 0.0, 0.0, True
-        for at, tk, us in usage_rows(sources, lo, now):
+        api_tokens, api_usd, api_priced, api_known = 0.0, 0.0, True, True
+        for at, tk, us, prov in usage_rows(sources, lo, now):
             if not inside(at, spans[tid]):
                 continue
             share = 1 / sum(1 for sp in spans.values() if inside(at, sp))
@@ -1004,10 +1089,31 @@ def bot_cost(h, st, t, now=None):
                 all_usd = False
             else:
                 usd += us * share
+            api = is_api(prov, apis)
+            if api is None:
+                api_known = False
+            elif api:
+                api_tokens += tk * share
+                if us:                        # OpenClaw writes 0 for a model it has no price for: unpriced, not free
+                    api_usd += us * share
+                else:
+                    api_priced = False
+        if ledgers:
+            # an experiment's API spend (always API, priced): every run finished since the bot's previous cost report
+            # on any task goes on this one, so none is lost when a queue outlives the task that started it
+            for at, tk, us in ledger_rows(ledgers, _load(RUN / "ledger-at.json", {}).get("at") or lo, now):
+                tokens += tk
+                usd += us
+                api_tokens += tk
+                api_usd += us
         wall = sum(max(0, min(b, now) - max(a, lo)) for a, b in spans[tid])
         cost = {"tokens": int(round(tokens)), "wall_clock_seconds": int(wall)}
         if all_usd and tokens:
             cost["usd_micros"] = int(round(usd))
+        if api_known:
+            cost["api"] = {"tokens": int(round(api_tokens))}
+            if api_tokens and api_priced:
+                cost["api"]["usd_micros"] = int(round(api_usd))
         return (cost if cost["tokens"] or cost["wall_clock_seconds"] else None), now
     except Exception as e:
         log(f"cost of {t.get('id')}: not measured ({str(e)[-200:]})")
@@ -1019,6 +1125,7 @@ def _cost_reported(tid, at):
     d = _load(f, {})
     d["cost_at"] = at
     _save(f, d)
+    _save(RUN / "ledger-at.json", {"at": at, "task": tid})     # experiment ledgers: counted up to here, on any task
 
 
 def do(h, req):

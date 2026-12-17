@@ -11,6 +11,9 @@ gateway measures): the record's `cost` has no field for a label, so the label is
   on a subscription), and only when every token in the report comes with one; a report made inside a running
   session has none.
 - wall_clock_seconds: how long the actor's attempts ran since its previous report.
+- api (record A9): {tokens, usd_micros?}, the part billed per token through an API key rather than a subscription:
+  a Claude Code session whose init line says it used an API key (`apiKeySource` other than "none"), a Codex login
+  made with an API key (auth.json). Left out when any counted run can't say (an older stream, an unreadable login).
 
 Standard library only: copied into every task folder (launch-task.sh, .hive-task/bin) and imported by the reviewer
 runner. Nothing here raises to its caller's caller: a cost that can't be read is no cost, never a failed post.
@@ -76,6 +79,53 @@ def _total(msgs: dict) -> int:
     return sum(sum(m.values()) for m in msgs.values())
 
 
+def api_source(stream_rows) -> bool | None:
+    """Whether a Claude Code session ran on an API key: its init line's apiKeySource ("none" for a subscription login
+    or a gateway's token, else the key's source: ANTHROPIC_API_KEY, apiKeyHelper, a Console login). None when no init
+    line says."""
+    for d in stream_rows:
+        if d.get("type") == "system" and d.get("subtype") == "init" and isinstance(d.get("apiKeySource"), str):
+            return d["apiKeySource"] != "none"
+    return None
+
+
+def codex_api(codex_home: str | None = None) -> bool | None:
+    """Whether Codex runs on an API key: its auth.json holds OPENAI_API_KEY and no ChatGPT login. None when it can't
+    be read."""
+    base = codex_home or os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    try:
+        a = json.loads(Path(base, "auth.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(a, dict):
+        return None
+    if str(a.get("auth_mode") or "").lower() in ("chatgpt", "chatgptauthtokens") or a.get("tokens"):
+        return False
+    return bool(a.get("OPENAI_API_KEY"))
+
+
+def with_api(cost: dict, api: bool | None) -> dict:
+    """cost with its record A9 `api` part, when it's known whether the run used an API key."""
+    if api is None:
+        return cost
+    part = {"tokens": int(cost.get("tokens") or 0) if api else 0}
+    if api and cost.get("usd_micros") is not None:
+        part["usd_micros"] = int(cost["usd_micros"])
+    return {**cost, "api": part}
+
+
+def clean_api(v) -> dict | None:
+    """A cost's `api` part as the record takes it ({tokens, usd_micros?}, non-negative integers), else None."""
+    if not isinstance(v, dict) or not isinstance(v.get("tokens"), (int, float)) or isinstance(v.get("tokens"), bool) \
+            or v["tokens"] < 0:
+        return None
+    out = {"tokens": int(v["tokens"])}
+    u = v.get("usd_micros")
+    if isinstance(u, (int, float)) and not isinstance(u, bool) and u >= 0:
+        out["usd_micros"] = int(u)
+    return out
+
+
 def result_cost(result: dict) -> dict:
     """{tokens, usd_micros?} from a Claude Code stream's `result` line: every model's usage (subagents' included),
     and Claude Code's own total_cost_usd."""
@@ -106,7 +156,7 @@ def claude_session_files(session_id: str, config_dir: str | None = None) -> list
 def claude_usage(stream: str | os.PathLike, config_dir: str | None = None) -> dict | None:
     """One Claude Code session's usage from its stream-json output (`claude -p --output-format stream-json`):
     {tokens, usd_micros (None unless ended), ended, start, end, source}. None when the file isn't Claude Code's."""
-    sid, start, end, result, msgs, seen = None, None, None, None, {}, False
+    sid, start, end, result, msgs, seen, api = None, None, None, None, {}, False, None
     rows = []
     for d in _lines(stream):
         seen = True
@@ -116,6 +166,8 @@ def claude_usage(stream: str | os.PathLike, config_dir: str | None = None) -> di
             end = t if end is None else max(end, t)
         if d.get("type") == "system" and d.get("subtype") == "init":
             sid = sid or d.get("session_id")
+            if isinstance(d.get("apiKeySource"), str):
+                api = d["apiKeySource"] != "none"
         elif d.get("type") == "result":
             result = d
         elif d.get("type") == "assistant":
@@ -126,7 +178,7 @@ def claude_usage(stream: str | os.PathLike, config_dir: str | None = None) -> di
         mtime = os.path.getmtime(stream)
     except OSError:
         mtime = None
-    out = {"start": start, "end": max(filter(None, [end, mtime]), default=None), "ended": result is not None}
+    out = {"start": start, "end": max(filter(None, [end, mtime]), default=None), "ended": result is not None, "api": api}
     if result is not None:
         rc = result_cost(result)
         out.update(tokens=rc["tokens"], usd_micros=rc.get("usd_micros"), source="result")
@@ -177,7 +229,7 @@ def codex_text_usage(text: str, codex_home: str | None = None) -> dict | None:
     if tokens is None:
         return None
     return {"tokens": tokens, "usd_micros": None, "ended": ended, "start": None, "end": None,
-            "source": "rollout" if roll else "output"}
+            "source": "rollout" if roll else "output", "api": codex_api(codex_home)}
 
 
 def codex_usage(log: str | os.PathLike, codex_home: str | None = None) -> dict | None:
@@ -249,6 +301,7 @@ def pending(task_dir, actor: str, task: str, now: float | None = None, usage_of=
     mine = state.get(key) or {}
     reported, last_at = dict(mine.get("reported") or {}), mine.get("at")
     tokens, usd, usd_whole, wall = 0, 0, True, 0.0
+    api_tokens, api_usd, api_known = 0, 0, True
     ats = attempts(task_dir, actor)
     for i, a in enumerate(ats):
         u = usage_of(a["output"], a.get("harness") or "")
@@ -257,10 +310,16 @@ def pending(task_dir, actor: str, task: str, now: float | None = None, usage_of=
         prev = reported.get(a["output"]) or {}
         dtok = max(0, int(u.get("tokens") or 0) - int(prev.get("tokens") or 0))
         tokens += dtok
-        if u.get("usd_micros") is None:
+        dusd = None if u.get("usd_micros") is None else max(0, u["usd_micros"] - int(prev.get("usd_micros") or 0))
+        if dusd is None:
             usd_whole = usd_whole and dtok == 0
         else:
-            usd += max(0, u["usd_micros"] - int(prev.get("usd_micros") or 0))
+            usd += dusd
+        if dtok and u.get("api") is None:
+            api_known = False
+        elif u.get("api"):
+            api_tokens += dtok
+            api_usd += dusd or 0
         reported[a["output"]] = {"tokens": max(int(u.get("tokens") or 0), int(prev.get("tokens") or 0)),
                                  **({"usd_micros": u["usd_micros"]} if u.get("usd_micros") is not None else {})}
         start = a.get("started") or u.get("start")
@@ -271,6 +330,8 @@ def pending(task_dir, actor: str, task: str, now: float | None = None, usage_of=
     cost = {"tokens": tokens, "wall_clock_seconds": int(wall)}
     if usd_whole and usd > 0:
         cost["usd_micros"] = usd
+    if api_known:
+        cost["api"] = {"tokens": api_tokens, **({"usd_micros": api_usd} if api_tokens and usd_whole and api_usd > 0 else {})}
     new = {**state, key: {"reported": reported, "at": now}}
     return (cost if tokens or cost["wall_clock_seconds"] else None), (sf, new)
 
@@ -306,9 +367,13 @@ def run_cost(stdout: str, stderr: str, seconds: float, cost_file: str | None = N
     if not c:
         u = codex_text_usage((stderr or "") + "\n" + (stdout or ""))
         if u:
-            c = {"tokens": u["tokens"]}
-    out = {k: int(v) for k, v in (c if isinstance(c, dict) else {}).items()
+            c = with_api({"tokens": u["tokens"]}, u.get("api"))
+    c = c if isinstance(c, dict) else {}
+    out = {k: int(v) for k, v in c.items()
            if k in ("tokens", "usd_micros") and isinstance(v, (int, float)) and v >= 0}
+    api = clean_api(c.get("api"))
+    if api is not None:
+        out["api"] = api
     out["wall_clock_seconds"] = max(0, int(seconds))
     return out
 
@@ -332,4 +397,11 @@ def add(a: dict | None, b: dict | None) -> dict | None:
     out = {k: int(a.get(k) or 0) + int(b.get(k) or 0) for k in ("tokens", "wall_clock_seconds")}
     if "usd_micros" in a and "usd_micros" in b:
         out["usd_micros"] = a["usd_micros"] + b["usd_micros"]
+    pa, pb = clean_api(a.get("api")), clean_api(b.get("api"))
+    if pa is not None and pb is not None:          # record A9: only when both runs could tell
+        t = pa["tokens"] + pb["tokens"]
+        out["api"] = {"tokens": t}
+        priced = lambda p: p["tokens"] == 0 or "usd_micros" in p
+        if t and priced(pa) and priced(pb):
+            out["api"]["usd_micros"] = pa.get("usd_micros", 0) + pb.get("usd_micros", 0)
     return out

@@ -124,6 +124,21 @@ USAGE["x"] = {"tokens": 10, "usd_micros": 2500, "ended": True, "end": 70}
 cost, _ = hive_cost.pending(d2, "a", "t2", now=100, usage_of=fake_usage)
 check("every token with Claude Code's dollars: usd_micros", cost == {"tokens": 10, "wall_clock_seconds": 60,
                                                                     "usd_micros": 2500}, cost)
+# A9: the api part from each run's own say (Claude Code's init line, Codex's login)
+d3 = T / "task3"
+(d3 / ".hive-task").mkdir(parents=True)
+(d3 / ".hive-task" / "attempts.jsonl").write_text("".join(json.dumps({"actor": "a", "output": o, "started": 10}) + "\n"
+                                                         for o in ("s1", "k1")))
+USAGE.update(s1={"tokens": 100, "usd_micros": 40, "ended": True, "end": 50, "api": False},
+             k1={"tokens": 30, "usd_micros": 9, "ended": True, "end": 70, "api": True})
+cost, _ = hive_cost.pending(d3, "a", "t3", now=100, usage_of=fake_usage)
+check("A9: api tokens and dollars of the runs on an API key", cost.get("api") == {"tokens": 30, "usd_micros": 9}, cost)
+USAGE["s1"] = {"tokens": 100, "usd_micros": 40, "ended": True, "end": 50, "api": None}
+cost, _ = hive_cost.pending(d3, "a", "t3", now=100, usage_of=fake_usage)
+check("A9: a run that can't say: no api part", "api" not in cost, cost)
+s3 = T / "worker-3.jsonl"
+jl(s3, [{**init, "apiKeySource": "none"}, asst("m1", 2, 8, 100, 1000)])
+check("A9: Claude Code's stream says it ran on no API key", hive_cost.claude_usage(s3, str(cfg))["api"] is False)
 cost, _ = hive_cost.pending(T / "no-such-folder", "a", "t2")
 check("a folder with no attempts: nothing, no error", cost is None)
 
@@ -207,8 +222,32 @@ check("from a [[cost: ...]] line", hive_cost.run_cost(out, "", 5, str(T / "none"
                                                                                       "wall_clock_seconds": 5})
 check("the line is taken off the report", "[[cost" not in hive_cost.strip_cost_line(out)
       and hive_cost.strip_cost_line(out).startswith("[[model:"))
+os.environ["CODEX_HOME"] = str(T / "codex-none")        # no login to read: no api part
 check("from Codex's own count", hive_cost.run_cost("review\nVERDICT: failed", "tokens used\n1,234\n", 9) ==
       {"tokens": 1234, "wall_clock_seconds": 9})
+(T / "codex-sub").mkdir()
+(T / "codex-sub" / "auth.json").write_text(json.dumps({"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "tokens": {"a": 1}}))
+os.environ["CODEX_HOME"] = str(T / "codex-sub")
+check("A9: Codex on a ChatGPT login: api tokens 0", hive_cost.run_cost("x", "tokens used\n1,234\n", 9)
+      == {"tokens": 1234, "wall_clock_seconds": 9, "api": {"tokens": 0}})
+(T / "codex-key").mkdir()
+(T / "codex-key" / "auth.json").write_text(json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-x"}))
+os.environ["CODEX_HOME"] = str(T / "codex-key")
+check("A9: Codex on an API key: all of it", hive_cost.run_cost("x", "tokens used\n1,234\n", 9)
+      == {"tokens": 1234, "wall_clock_seconds": 9, "api": {"tokens": 1234}})
+del os.environ["CODEX_HOME"]
+cf.write_text('{"tokens": 4000, "usd_micros": 900, "api": {"tokens": 4000, "usd_micros": 900}}\n')
+check("A9: the cost file's api part is kept", hive_cost.run_cost("x", "", 1, str(cf)).get("api")
+      == {"tokens": 4000, "usd_micros": 900})
+check("A9: added: api when both runs know it", hive_cost.add({"tokens": 5, "api": {"tokens": 5, "usd_micros": 7}},
+                                                            {"tokens": 3, "api": {"tokens": 0}}).get("api")
+      == {"tokens": 5, "usd_micros": 7})
+check("A9: added: no api when one run doesn't know", "api" not in hive_cost.add({"tokens": 5, "api": {"tokens": 5}},
+                                                                               {"tokens": 3}))
+check("A9: Claude Code's init line: an API key or not",
+      hive_cost.api_source([{"type": "system", "subtype": "init", "apiKeySource": "ANTHROPIC_API_KEY"}]) is True
+      and hive_cost.api_source([{"type": "system", "subtype": "init", "apiKeySource": "none"}]) is False
+      and hive_cost.api_source([{"type": "system", "subtype": "init"}]) is None)
 check("nothing known but the time", hive_cost.run_cost("review", "", 3) == {"wall_clock_seconds": 3})
 check("added: usd only when both have it", hive_cost.add({"tokens": 1, "wall_clock_seconds": 2, "usd_micros": 5},
                                                          {"tokens": 3, "wall_clock_seconds": 4})
