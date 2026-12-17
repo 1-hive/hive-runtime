@@ -148,4 +148,81 @@ try:
     check('"cost": false turns it off', calls[-1][1] is None, calls)
 finally:
     ch.time.time = real_time
-print("PASSED: a bot's cost on a task from its own model-call logs, split where tasks overlap")
+
+# ---- record A9: the part billed through an API key ----------------------------------------------------------------
+# Iter's log names the provider in its model; t1 worked 0..1000, t2 500..1500 (overlap halves)
+log.write_text("".join(json.dumps(r) + "\n" for r in [
+    {"at": B + 100, "model": "anthropic/claude-opus-5-5", "total": 1000},            # subscription, t1 only
+    {"at": B + 200, "model": "singularitycompute/qwen/qwen3.8-27b", "total": 400},   # API, t1 only
+    {"at": B + 600, "model": "anthropic-api/claude-opus-5-5", "total": 2000},        # API (-api), shared: 1000
+]))
+ch._save(ch.TASKS / "t1.json", {})
+h7 = FakeHive({})
+c7, _ = ch.bot_cost(h7, STATE, t1, now=B + 1000)
+check("api: tokens of API providers' calls, shared ones halved, no price in Iter's log",
+      c7.get("api") == {"tokens": 400 + 1000} and c7["tokens"] == 1000 + 400 + 1000, c7)
+log.write_text(json.dumps({"at": B + 100, "model": "anthropic/claude-opus-5-5", "total": 1000}) + "\n")
+check("api: tokens 0 when every call was on a subscription",
+      ch.bot_cost(h7, STATE, t1, now=B + 1000)[0].get("api") == {"tokens": 0})
+log.write_text(json.dumps({"at": B + 100, "model": "anthropic/claude-opus-5-5", "total": 1000}) + "\n"
+               + json.dumps({"at": B + 150, "model": "claude-opus-5-5", "total": 10}) + "\n")
+check("api: left out when a call doesn't name its provider", "api" not in ch.bot_cost(h7, STATE, t1, now=B + 1000)[0])
+log.write_text(json.dumps({"at": B + 100, "model": "anthropic/claude-opus-5-5", "total": 1000}) + "\n")
+check('api: config "api_providers" names one',
+      ch.bot_cost(FakeHive({"api_providers": ["anthropic"]}), STATE, t1, now=B + 1000)[0].get("api") == {"tokens": 1000})
+log.unlink()
+
+# providers from an OpenClaw config: an api_key login, an apiKey with a remote baseUrl; not OAuth, tokens or local
+oc = T / "openclaw.json"
+oc.write_text(json.dumps({"auth": {"profiles": {
+    "anthropic:hive": {"provider": "anthropic", "mode": "token"}, "openai:me": {"provider": "openai", "mode": "oauth"},
+    "acme:manual": {"provider": "acme", "mode": "api_key"}}},
+    "models": {"providers": {"ollama": {"baseUrl": "http://172.18.0.1:11434", "apiKey": "x"},
+                             "remote": {"baseUrl": "https://llm.example.com/v1", "apiKey": "x"}, "anthropic": {}}}}))
+ap = ch.api_providers(FakeHive({"beacon": {"openclaw_auth": {"config": str(oc)}}}))
+check("api providers from the OpenClaw config", {"acme", "remote"} <= ap and not ({"anthropic", "openai", "ollama"} & ap), ap)
+check("api providers by name when the config can't be read",
+      ch.api_providers(FakeHive({"openclaw_config": str(T / "nope.json")})) == set(ch.API_BY_NAME))
+
+# OpenClaw rows name their provider; an API call's price counts only when OpenClaw has one (0 = no price set)
+db2 = T / "oc2.sqlite"
+con = sqlite3.connect(db2)
+con.execute("create table transcript_events (session_id text, seq integer, event_json text, created_at integer, "
+            "event_zstd blob)")
+def pmsg(s, provider, usage):
+    con.execute("insert into transcript_events values ('s', ?, ?, ?, null)",
+                (s, json.dumps({"type": "message", "message": {"role": "assistant", "provider": provider,
+                                                               "usage": usage}}), (B + s) * 1000))
+pmsg(100, "anthropic", {"totalTokens": 5000, "cost": {"total": 0.5}})
+pmsg(200, "anthropic-api", {"totalTokens": 300, "cost": {"total": 0.03}})
+con.commit()
+ch._save(ch.TASKS / "t1.json", {})
+c8, _ = ch.bot_cost(FakeHive({"beacon": {"watch": [str(db2)]}}), STATE, t1, now=B + 1000)
+check("OpenClaw: api tokens and their own price", c8.get("api") == {"tokens": 300, "usd_micros": 30000}, c8)
+pmsg(300, "singularitycompute", {"totalTokens": 700, "cost": {"total": 0}})
+con.commit()
+con.close()
+ch._save(ch.TASKS / "t1.json", {})
+c9, _ = ch.bot_cost(FakeHive({"beacon": {"watch": [str(db2)]}}), STATE, t1, now=B + 1000)
+check("an API call OpenClaw has no price for: api tokens, no api dollars", c9.get("api") == {"tokens": 1000}, c9)
+
+# the record's ext.cost keeps a well-formed api part; a record before A9 gets the cost without it
+check("clean_cost keeps api", ch.clean_cost({"tokens": 5, "api": {"tokens": 2, "usd_micros": 3, "x": 1}})
+      == {"tokens": 5, "api": {"tokens": 2, "usd_micros": 3}})
+check("clean_cost drops a malformed api", ch.clean_cost({"tokens": 5, "api": {"usd_micros": 3}}) == {"tokens": 5})
+sent = []
+class OldRecord:
+    c = {}
+    def takes_model_flag(self):
+        return False
+    def hive(self, *args):
+        d = json.loads(args[args.index("--data") + 1])
+        sent.append(d)
+        if "api" in ((d.get("ext") or {}).get("cost") or {}):
+            raise ch.Failed("hive emit: SCHEMA_INVALID: ext: Additional properties are not allowed ('api')")
+        return json.dumps({"position": 9})
+e = ch.Hive.emit(OldRecord(), "task.reported", "t1", {"kind": "progress"}, cost={"tokens": 5, "api": {"tokens": 1}})
+check("a record before A9: posted with the cost, without its api part",
+      e == {"position": 9} and sent[-1]["ext"]["cost"] == {"tokens": 5} and len(sent) == 2, sent)
+
+print("PASSED: a bot's cost on a task from its own model-call logs, split where tasks overlap, and its API part")

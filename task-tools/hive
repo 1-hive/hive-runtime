@@ -53,48 +53,57 @@ def opt(args, name):
 
 
 def with_cost(args):
-    """(args with ext.cost in --data, pending state) or (None, None) when this call takes no cost."""
+    """(args with ext.cost in --data, pending state, the same args with the cost's record A9 `api` part left out
+    (None when it has none), for a record whose profile predates A9) or (None, None, None) when this call takes no
+    cost."""
     if len(args) < 2 or args[0] != "emit":
-        return None, None
+        return None, None, None
     import hive_cost
     if args[1] not in hive_cost.COST_TYPES:
-        return None, None
+        return None, None, None
     _, task = opt(args, "--task")
     actor = os.environ.get("HIVE_ACTOR") or os.environ.get("HIVE_VIA", "").rpartition(":")[2]
     if not task or not actor:
-        return None, None
+        return None, None, None
     i, raw = opt(args, "--data")
     try:
         data = json.loads(raw) if raw else {}
     except ValueError:
-        return None, None
+        return None, None, None
     if not isinstance(data, dict) or not isinstance(data.get("ext", {}), dict) or "cost" in (data.get("ext") or {}):
-        return None, None
+        return None, None, None
     task_dir = Path(os.environ.get("HIVE_TASK_DIR") or HERE.parent.parent)
     cost, pend = hive_cost.pending(task_dir, actor, task)
     if not cost:
-        return None, None
-    data["ext"] = {**(data.get("ext") or {}), "cost": cost}
-    new = list(args)
-    if i is None:
-        new += ["--data", json.dumps(data)]
-    elif new[i].startswith("--data="):
-        new[i] = "--data=" + json.dumps(data)
-    else:
-        new[i] = json.dumps(data)
-    return new, pend
+        return None, None, None
+
+    def put(c):
+        d = {**data, "ext": {**(data.get("ext") or {}), "cost": c}}
+        new = list(args)
+        if i is None:
+            new += ["--data", json.dumps(d)]
+        elif new[i].startswith("--data="):
+            new[i] = "--data=" + json.dumps(d)
+        else:
+            new[i] = json.dumps(d)
+        return new
+    return put(cost), pend, (put({k: v for k, v in cost.items() if k != "api"}) if "api" in cost else None)
 
 
 def main() -> int:
     hive, args = real_hive(), sys.argv[1:]
     try:
-        new, pend = with_cost(args)
+        new, pend, plain = with_cost(args)
     except Exception as e:   # never the post's failure
         log(f"no cost for {args[:2]}: {type(e).__name__}: {e}")
-        new, pend = None, None
+        new, pend, plain = None, None, None
     if not new:
         os.execv(hive, [hive, *args])
     r = subprocess.run([hive, *new], capture_output=True, text=True)
+    refused = lambda r: r.returncode != 0 and "SCHEMA_INVALID" in (r.stdout + r.stderr) and "ext" in (r.stdout + r.stderr)
+    if plain and refused(r):           # a profile before record A9: the cost without its API part
+        log(f"the record refused ext.cost.api on {args[1]}; posting the cost without it")
+        r = subprocess.run([hive, *plain], capture_output=True, text=True)
     if r.returncode != 0 and "SCHEMA_INVALID" in (r.stdout + r.stderr) and "ext" in (r.stdout + r.stderr):
         log(f"the record refused ext.cost on {args[1]}: {(r.stdout + r.stderr).strip()[-300:]}; posting without it")
         os.execv(hive, [hive, *args])
