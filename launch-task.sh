@@ -397,7 +397,8 @@ case "$HARNESS" in claude-code*) MODELENV+=(HIVE_MODEL_STREAM="$OUT") ;; esac
 # its session and after its tool calls. Copied fresh at every launch, so a restart runs the current version.
 TT=$DIR/.hive-task
 mkdir -p "$TT/bin"
-cp "$RUNTIME_DIR/task-tools/hive" "$RUNTIME_DIR/task-tools/hive_cost.py" "$RUNTIME_DIR/task-tools/notes-hook.py" "$TT/bin/"
+cp "$RUNTIME_DIR/task-tools/hive" "$RUNTIME_DIR/task-tools/hive_cost.py" "$RUNTIME_DIR/task-tools/auto_cause.py" \
+   "$RUNTIME_DIR/task-tools/notes-hook.py" "$TT/bin/"
 chmod 0755 "$TT/bin/hive" "$TT/bin/notes-hook.py"
 jq -nc --arg a "$ACTOR" --arg r "$ROLE" --arg h "$HARNESS" --arg o "$OUT" --arg n "$ATTEMPT" --argjson s "$(date +%s)" \
   '{actor: $a, role: $r, harness: $h, output: $o, attempt: $n, started: $s}' >> "$TT/attempts.jsonl"

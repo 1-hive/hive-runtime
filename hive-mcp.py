@@ -20,6 +20,16 @@ import os
 import subprocess
 import tempfile
 import urllib.request
+import sys
+
+# auto_cause.py sits beside this file in the agent image, and in task-tools/ in the repo
+for _d in (os.path.dirname(os.path.abspath(__file__)),
+           os.path.join(os.path.dirname(os.path.abspath(__file__)), "task-tools")):
+    sys.path.append(_d)
+try:
+    import auto_cause
+except ImportError:   # an image built before it: emits keep only the causes given
+    auto_cause = None
 
 try:   # mcp 2.x
     from mcp.server.mcpserver import MCPServer
@@ -120,7 +130,8 @@ def emit(event_type: str, data: dict, task_id: str = "", goal_id: str = "", refs
     {"rel": "order", "repo": "workspace", "path": "projects/.../orders/x.md"} (a committed, pushed
     file or directory) or {"rel": "code", "repo": "mtg-player", "commit": "<sha>"} (a whole commit).
     `cause_event` is the id of the event this one responds to, `cause_external` what outside the record
-    caused it (e.g. "telegram:<chat id>/<message id>"); record A5, hive-record 1.3.0 and later.
+    caused it (e.g. "telegram:<chat id>/<message id>"); record A5, hive-record 1.3.0 and later. With neither, an
+    event on a task gets the event it responds to (e.g. task.closed: the latest review.recorded).
     The gateway checks legality and refuses with a code and a reason."""
     args = ["hive", "emit", event_type, "--data", json.dumps(data)]
     if task_id:
@@ -131,6 +142,8 @@ def emit(event_type: str, data: dict, task_id: str = "", goal_id: str = "", refs
         args += ["--cause-event", cause_event]
     if cause_external:
         args += ["--cause-external", cause_external]
+    if auto_cause and task_id:   # no cause given: the event this one responds to (auto_cause.RULES)
+        args = ["hive", *auto_cause.with_cause("hive", args[1:], env=os.environ)]
     with tempfile.TemporaryDirectory() as tmp:
         for i, r in enumerate(refs or []):
             pin = os.path.join(tmp, f"{i}.pin")
