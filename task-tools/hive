@@ -6,7 +6,8 @@ On `hive emit task.reported|task.result_posted|review.recorded --task T`, it add
 wall-clock time from the harness's logs of this actor's attempts in this folder since its previous cost report; dollars
 only where the harness gave them for all of it) unless the agent's --data already has one, and remembers what it
 reported once the record has the event. A cost that can't be read, or a record that refuses ext.cost, is never the
-post's failure: it posts without it. Everything else goes to the real `hive` untouched.
+post's failure: it posts without it. An emit with no cause of its own gets the event it responds to as its cause
+(auto_cause.py). Everything else goes to the real `hive` untouched.
 """
 import json
 import os
@@ -92,6 +93,11 @@ def with_cost(args):
 
 def main() -> int:
     hive, args = real_hive(), sys.argv[1:]
+    try:   # a task folder set up before auto_cause.py existed has no copy of it
+        import auto_cause
+        args = auto_cause.with_cause(hive, args)
+    except ImportError:
+        pass
     try:
         new, pend, plain = with_cost(args)
     except Exception as e:   # never the post's failure

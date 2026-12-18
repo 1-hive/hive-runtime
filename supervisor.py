@@ -64,6 +64,9 @@ from pathlib import Path
 import hive_paths as hp
 import jobs
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "task-tools"))
+import auto_cause  # noqa: E402
+
 ROOT = hp.WORK_DIR
 ROUTE = ROOT / ".route"
 HOME = ROOT / ".supervisor"
@@ -499,6 +502,8 @@ def emit(etype: str, task: str, data: dict, refs: list[str] = (), dry: bool = Fa
     args = ["emit", etype, f"--{on}", task, "--data", json.dumps(data)]
     for r in refs:
         args += ["--ref", r]
+    if on == "task" and not dry:   # the event it responds to (record A5 cause), as the sidecars name theirs
+        args = auto_cause.with_cause("hive", args, env=ENV)
     if dry:
         log(f"DRY {etype} {task} {data}")
         return
