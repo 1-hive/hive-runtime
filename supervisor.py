@@ -334,8 +334,18 @@ def limit_resets_at(task: str, n: int) -> float | None:
         tail = Path(out).read_bytes()[-20000:]
     except (OSError, ValueError, TypeError):
         return None
-    found = [int(m) for m in LIMIT_RESET.findall(tail)]
-    return float(max(found)) if found else None
+    # Claude Code reports every window it tracks (five-hour, seven-day...), each with its own resetsAt; only a window
+    # whose status is "rejected" stopped the attempt. Taking the latest of all of them picked a seven-day window that
+    # was still allowed, past LIMIT_WAIT_MAX_S, so g1-2-train (2026-12-18) was restarted three times into a five-hour
+    # limit and escalated instead of waiting 38 minutes.
+    def own_object(m):   # the text of the JSON object holding this resetsAt, as far as it has no nested braces
+        before = re.split(rb"[{}]", tail[max(0, m.start() - 300):m.start()])[-1]
+        after = re.split(rb"[{}]", tail[m.end():m.end() + 300])[0]
+        return before + after
+    hits = [(int(m.group(1)), own_object(m)) for m in LIMIT_RESET.finditer(tail)]
+    rejected = [r for r, obj in hits if re.search(rb'"status"\s*:\s*"rejected"', obj)]
+    found = [r for r, _ in hits]
+    return float(max(rejected) if rejected else min(found)) if found else None
 
 
 MAX_REVIEW_LIMITS = 3   # reviewer ends on a usage limit, for one result, before the operator hears

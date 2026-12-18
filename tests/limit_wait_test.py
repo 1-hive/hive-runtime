@@ -56,6 +56,20 @@ HIST[:] = [ev(1, "task.assigned", 9000), ev(2, "task.restarted", 8000, reason="x
 # The limit resets in 30 minutes: no restart, no escalation, even with attempts used up.
 limited(NOW + 1800)
 assert sup.limit_resets_at(TASK, 5) == float(int(NOW + 1800))
+
+# As Claude Code writes it (g1-2-train, 2026-12-18): every window with its own resetsAt; the five-hour one is
+# rejected, the seven-day one (reset in 3.4 days, past the 48 h cap) still allowed. The rejected window counts.
+OUT.write_text(
+    '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":%d,"rateLimitType":"five_hour",'
+    '"overageStatus":"rejected","memberSpendLimit":{"x":1}}}\n'
+    '{"type":"rate_limit_event","rate_limit_info":{"resetsAt":%d,"status":"allowed","rateLimitType":"seven_day"}}\n'
+    % (NOW + 2280, NOW + 3.4 * 86400))
+assert sup.limit_resets_at(TASK, 5) == float(int(NOW + 2280)), sup.limit_resets_at(TASK, 5)
+# resetsAt before status, as in the real output
+OUT.write_text('{"rate_limit_info":{"resetsAt":%d,"status":"rejected"}}\n{"rate_limit_info":{"resetsAt":%d,'
+               '"status":"allowed"}}\n' % (NOW + 600, NOW + 300000))
+assert sup.limit_resets_at(TASK, 5) == float(int(NOW + 600))
+limited(NOW + 1800)
 sup.supervise(t, NOW, dry=False)
 assert not restarts and not emitted, (restarts, emitted)
 
