@@ -4,9 +4,11 @@
 import importlib.util
 import json
 import os
+import signal
 import stat
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -32,6 +34,7 @@ for line in sys.stdin:
         if a is None:
             time.sleep(30)
         print(json.dumps(dict(a, id=2)), flush=True)
+        time.sleep(60)   # like the real one, it doesn't leave when the probe stops reading
 """)
     f.chmod(f.stat().st_mode | stat.S_IEXEC)
     return [str(f), "app-server"]
@@ -56,6 +59,36 @@ u = rr.codex_usage(fake("silent", None), timeout=3)
 assert "no answer" in u["error"], u
 u = rr.codex_usage([str(tmp / "missing"), "app-server"], timeout=3)
 assert u["error"].startswith("can't run"), u
+
+# npm's codex is a launcher that starts the real binary as a child: the probe leaves neither running (pop-os, 2026-12-19:
+# 904 orphaned app-servers filled its memory and the OpenClaw gateway was OOM-killed)
+pidfile = tmp / "child.pid"
+launcher = tmp / "launcher"
+launcher.write_text(f"""#!{sys.executable}
+import subprocess, sys
+c = subprocess.Popen([{ok[0]!r}, "app-server"])
+open({str(pidfile)!r}, "w").write(str(c.pid))
+sys.exit(c.wait())
+""")
+launcher.chmod(launcher.stat().st_mode | stat.S_IEXEC)
+
+
+def running(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+u = rr.codex_usage([str(launcher), "app-server"], timeout=20)
+assert u["plan"] == "team", u
+child, end = int(pidfile.read_text()), time.time() + 5
+while running(child) and time.time() < end:
+    time.sleep(0.05)
+left = running(child)
+if left:
+    os.kill(child, signal.SIGKILL)
+assert not left, "the launcher's child outlived the probe"
 
 # which reviewers probe: a Codex review command, unless the config says otherwise
 assert rr.usage_probe_cmd({"review_cmd": ["/opt/hive/codex/node_modules/.bin/codex", "exec", "x"]}) == \
