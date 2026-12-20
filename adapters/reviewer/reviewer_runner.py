@@ -46,6 +46,7 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -93,7 +94,7 @@ def codex_usage(cmd: list[str], timeout: float = 60) -> dict:
             {"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"}]
     try:
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                             cwd=os.environ.get("HOME") or "/")
+                             cwd=os.environ.get("HOME") or "/", start_new_session=True)
     except OSError as e:
         return {"read_at": now, "error": f"can't run {cmd[0]}: {e}"[:200]}
     try:
@@ -130,7 +131,7 @@ def codex_usage(cmd: list[str], timeout: float = 60) -> dict:
         return {"read_at": now, "error": f"{type(e).__name__}: {e}"[:200]}
     finally:
         try:
-            p.kill()
+            os.killpg(p.pid, signal.SIGKILL)   # the whole group: npm's codex is a launcher, and its child outlives it
             p.wait(timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             pass
