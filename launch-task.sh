@@ -134,8 +134,11 @@ INPUTS=$(python3 "$RUNTIME_DIR/inputs.py" stage "$TASK" --key "$KEY" --task-dir 
   || { echo "host inputs: not launching" >&2; exit 2; }
 IDIR=$(jq -r '.dir // empty' <<<"$INPUTS")
 IMNT=()
+# One Hive R3: the hive's Atomspace view, read-only, when the host keeps one ($ROOT/.atoms, hive-atoms tail; the deploy
+# gives group hive read access). Agents query it with hive-atoms (HIVE_ATOMS_TREE); it is a copy, never the authority.
+[ -f "$ROOT/.atoms/manifest.json" ] && IMNT+=(-v "$ROOT/.atoms:/hive/atoms:ro" -e HIVE_ATOMS_TREE=/hive/atoms)
 if [ -n "$IDIR" ]; then
-  IMNT=(-v "$IDIR:$IDIR:ro")
+  IMNT+=(-v "$IDIR:$IDIR:ro")
   echo "host inputs: $(jq -r '[.inputs[].name] | join(", ")' <<<"$INPUTS") ($IDIR)"
 fi
 

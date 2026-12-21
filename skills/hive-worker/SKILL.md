@@ -22,6 +22,7 @@ Every agent working a task in 1-hive (worker or reviewer) follows this. The proj
 - A task-scoped directory, named in your kickoff, holding your own clones of the workspace and the code repositories.
 - Code changes go on the branch `hive/<task-id>`, pushed to the local remote. Never push to `main`: merging is decided after review.
 - Commit and push before you refer to anything. The record holds pins, not content: `hive-pin mint <repo> <path> --commit <sha>` for a file or directory, `hive-pin mint <repo> --commit <sha>` for a whole commit, using the registry in your task directory.
+- **The hive's Atomspace view** (One Hive R3), when mounted: `$HIVE_ATOMS_TREE` (`/hive/atoms`, read-only), the record as MeTTa atoms (state, log, derived attempts and review rounds), kept within about 30 s of the record's head. Ask it about the hive's history with `hive-atoms ask --list`, `hive-atoms ask <name> <args>` or `hive-atoms query '<MeTTa>'` (the hive-atoms skill). It is a copy, as of its `manifest.json` head: the record (`hive task`, `hive events`) stays the authority, and you change things only there.
 - The order's `ext.repos` (`hive task <id>`) names the code repositories you may change. `base.json` in your task directory holds the commit each one's branch started from.
 
 ## Running mode

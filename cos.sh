@@ -103,8 +103,10 @@ case "${1:-}" in
       exec bash -c 'while tmux has-session -t cos 2>/dev/null; do sleep 15; done'
     fi
     "${P[@]}" rm -f "$NAME" >/dev/null 2>&1 || true
+    # One Hive R3: the Atomspace view, read-only, when the host keeps one (hive-atoms tail into $HIVE_WORK_DIR/.atoms).
+    ATOMS=(); [ -f "$HIVE_WORK_DIR/.atoms/manifest.json" ] && ATOMS=(-v "$HIVE_WORK_DIR/.atoms:/hive/atoms:ro" -e HIVE_ATOMS_TREE=/hive/atoms)
     exec "${P[@]}" run --rm --name "$NAME" --init "${NET[@]}" \
-      -v "$HIVE_WORK_DIR/.ports:/run/hive-ports:ro" \
+      -v "$HIVE_WORK_DIR/.ports:/run/hive-ports:ro" "${ATOMS[@]}" \
       -v "$D:/cos" -w /cos "${CREDS[@]}" \
       -e HIVE_URL=http://127.0.0.1:8470 -e "HIVE_ID=$HIVE_ID" -e HIVE_KEY_FILE=/keys/cos.key \
       -e HIVE_VIA=claude-code:cos -e HIVEPIN_REPOSITORY_REGISTRY_PATH=/cos/registry.json \
