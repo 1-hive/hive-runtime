@@ -35,6 +35,9 @@ folder and a checkpoint report on the record. The supervisor checks the request,
 in the task's route state (outside the worker's folder), and restarts the worker with class
 `checkpoint` and the facts or hint as they now stand, so the router recomputes the tier.
 Checkpoints don't count as failed attempts; a task may make MAX_CHECKPOINTS of them.
+A worker may also end its attempt for a fresh context (worker contract, "A fresh context"): its
+last event a checkpoint report, no route-checkpoint.json. It's restarted without using up an attempt
+(handoff(): at most MAX_HANDOFFS between two results, MAX_HANDOFFS_TOTAL in all).
 
 A restart's context is generated from the record (order, last reports, reason),
 committed to the workspace and pinned on task.restarted, then the worker is
@@ -84,6 +87,13 @@ REASON_MAX = 500   # the record's maxLength for an event's reason
 RESTART_FILE = "restart-request.json"   # op restart on a task with no open escalation: {"at": epoch, "note"}
 MAX_NUDGES = 2
 MAX_CHECKPOINTS = 3  # routing checkpoints per task
+# A worker that ends its attempt on purpose right after a checkpoint report, for a fresh context (worker contract,
+# "A fresh context"), is restarted without using up an attempt; at most MAX_HANDOFFS times between results, so a
+# worker that keeps handing off without posting anything still reaches repeated_failure.
+HANDOFF_REASON = "the worker ended its attempt after a checkpoint report, for a fresh context"
+MAX_HANDOFFS = 2         # free hand-offs between two results
+MAX_HANDOFFS_TOTAL = 4   # and in all, since the operator's latest fresh attempt (a worker that keeps posting failing
+                         # results and handing off still reaches repeated_failure)
 # Long-lived agents (HIVE_LONG_LIVED_ACTORS: comma-separated actor-id patterns, e.g. "worker.*,reviewer.astra"):
 # no process to watch, nothing to relaunch. The ladder is nudge, nudge, escalate to the chief of staff, who
 # reassigns. An owner the Floor shows can't run gets no nudges and one escalation, until it is active again. A result they must review that waits longer than HIVE_REVIEW_WAIT_SECONDS is escalated too.
@@ -582,9 +592,28 @@ def attempts_used(t: dict, hist: list[dict]) -> int:
         at = ts(mark["recorded_at"]) or 0
         cps = [c for c in cps if (ts(c.get("at")) or 0) > at]
     after = mark["position"] if mark else 0
-    limited = sum(1 for e in hist if e["type"] == "task.restarted" and e["position"] > after
-                  and str((e.get("data") or {}).get("reason", "")).startswith(LIMIT_REASON))
-    return attempt - len(cps) - limited
+    free = sum(1 for e in hist if e["type"] == "task.restarted" and e["position"] > after
+               and str((e.get("data") or {}).get("reason", "")).startswith((LIMIT_REASON, HANDOFF_REASON)))
+    return attempt - len(cps) - free
+
+
+def handoff(t: dict, hist: list[dict], since: float) -> bool:
+    """Whether the attempt that began at `since` ended on purpose for a fresh context: the owner's last event in it
+    is a checkpoint report (task.reported, kind checkpoint), and fewer than MAX_HANDOFFS such free restarts have
+    happened since the task's latest result. 1-hive r3-d2-log (2026-12-18): a worker posted three results in one
+    attempt, then a checkpoint saying it would restart for a fresh context, and ended; that end was counted as its
+    fourth failed attempt and escalated to the operator, and the task sat for 22 hours."""
+    owner = t.get("owner")
+    mine = [e for e in hist if (e.get("actor") or {}).get("id") == owner and (ts(e.get("recorded_at")) or 0) >= since - 5
+            and str(e.get("type", "")).startswith("task.")]
+    if not mine or mine[-1]["type"] != "task.reported" or (mine[-1].get("data") or {}).get("kind") != "checkpoint":
+        return False
+    mark = operator_restart(hist)
+    handoffs = [e["position"] for e in hist if e["type"] == "task.restarted"
+                and e["position"] > (mark["position"] if mark else 0)
+                and str((e.get("data") or {}).get("reason", "")).startswith(HANDOFF_REASON)]
+    last_result = max((e["position"] for e in hist if e["type"] == "task.result_posted"), default=0)
+    return len(handoffs) < MAX_HANDOFFS_TOTAL and sum(1 for p in handoffs if p > last_result) < MAX_HANDOFFS
 
 
 def verdict_is_recent(t: dict, now: float, every: int) -> bool:
@@ -620,7 +649,9 @@ def restart(t: dict, events: list[dict], reason: str, cls: str, dry: bool) -> No
                        "Then post a new result.\n")
     checkpoint_note = ("\n**This is a routing checkpoint, not a failure:** the previous attempt asked to be routed "
                        "again, so this attempt may run on another model. Your latest report is the handoff: "
-                       "continue from it.\n") if cls == "checkpoint" else ""
+                       "continue from it.\n") if cls == "checkpoint" else (
+        "\n**This is the fresh context you asked for, not a failure:** your previous attempt ended after a checkpoint "
+        "report. That report is the handoff: continue from it.\n" if reason.startswith(HANDOFF_REASON) else "")
     project = t.get("project") or (os.environ.get("HIVE_DEFAULT_REPO") or "mtg-player")
     rel = f"projects/{project}/runs/{task}/restart-{attempt + 1}.md"
     body = f"""# Restart context: {task}, attempt {attempt + 1}
@@ -698,6 +729,9 @@ def never_launched(t: dict, now: float, dry: bool) -> None:
 
 
 BUDGETS = HOME / "budget-escalated.json"   # goal -> the budget it was last escalated for
+# A cost's usd_micros is the harness's list-price estimate of the run (Claude Code's total_cost_usd), whether it ran
+# on a subscription or an API key; only ext.cost.api (record A9) is billed per token. Say so where it's shown.
+BUDGET_LABELS = {"usd_micros": "usd_micros (list-price estimate, not billed spend)"}
 
 
 def check_budgets(state: dict, now: float, dry: bool) -> None:
@@ -711,7 +745,7 @@ def check_budgets(state: dict, now: float, dry: bool) -> None:
         if g["status"] != "active" or not budget or g.get("escalation") or done.get(g["id"]) == budget:
             continue
         spent = {**(g.get("spent") or {}), "wall_clock_seconds": int(now - (ts(g.get("approved_at")) or now))}
-        over = [f"{k} {spent.get(k, 0)} of {v}" for k, v in budget.items() if spent.get(k, 0) > v]
+        over = [f"{BUDGET_LABELS.get(k, k)} {spent.get(k, 0)} of {v}" for k, v in budget.items() if spent.get(k, 0) > v]
         if not over:
             continue
         emit("goal.escalated", g["id"], {"to": "operator", "code": "budget_exceeded",
@@ -834,6 +868,13 @@ def supervise(t: dict, now: float, dry: bool) -> None:
                 restart(t, hist, f"{LIMIT_REASON} at "
                                  f"{dt.datetime.fromtimestamp(reset, dt.timezone.utc):%Y-%m-%d %H:%M} UTC", "interrupted", dry)
                 return
+        # A worker that ended on purpose after a checkpoint report, for a fresh context: not a failed attempt
+        # (bounded by MAX_HANDOFFS between results). Not when it ended on a usage limit: that has its own ladder.
+        # After reviews that didn't pass (review-wait.py exit 11) it stays a failed check for routing, so the next
+        # attempt may go to a stronger model, as the contract says.
+        if failure_class(task, "worker", n) != "capacity" and handoff(t, hist, pid_start):
+            restart(t, hist, HANDOFF_REASON, "failed_check" if sent_back else "interrupted", dry)
+            return
         # Checkpoints are not failed attempts.
         if used >= MAX_ATTEMPTS:
             emit("task.escalated", task, {"to": "operator", "code": "repeated_failure",
