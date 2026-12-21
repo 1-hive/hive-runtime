@@ -398,8 +398,11 @@ case "$HARNESS" in claude-code*) MODELENV+=(HIVE_MODEL_STREAM="$OUT") ;; esac
 TT=$DIR/.hive-task
 mkdir -p "$TT/bin"
 cp "$RUNTIME_DIR/task-tools/hive" "$RUNTIME_DIR/task-tools/hive_cost.py" "$RUNTIME_DIR/task-tools/auto_cause.py" \
-   "$RUNTIME_DIR/task-tools/notes-hook.py" "$TT/bin/"
-chmod 0755 "$TT/bin/hive" "$TT/bin/notes-hook.py"
+   "$RUNTIME_DIR/task-tools/notes-hook.py" "$RUNTIME_DIR/task-tools/review-finish.sh" "$TT/bin/"
+chmod 0755 "$TT/bin/hive" "$TT/bin/notes-hook.py" "$TT/bin/review-finish.sh"
+# A reviewer on Claude Code runs through review-finish.sh: a session that ends without a verdict on the record is
+# resumed once and asked to record the verdict it reached, instead of the whole review being redone.
+FINISH=(); [ "$ROLE" = reviewer ] && FINISH=("$TT/bin/review-finish.sh" "$OUT")
 jq -nc --arg a "$ACTOR" --arg r "$ROLE" --arg h "$HARNESS" --arg o "$OUT" --arg n "$ATTEMPT" --argjson s "$(date +%s)" \
   '{actor: $a, role: $r, harness: $h, output: $o, attempt: $n, started: $s}' >> "$TT/attempts.jsonl"
 if [ "$ROLE" = worker ]; then
@@ -562,14 +565,14 @@ case "$HARNESS" in
   claude-code)
     # Print mode, not --bg: nothing can wait on a permission prompt overnight.
     # A refused action is returned to the agent, which takes another route.
-    nohup "${RUN[@]}" claude -p --model "$MODEL" ${EFFORT:+--effort "$EFFORT"} --permission-mode auto \
+    nohup "${RUN[@]}" "${FINISH[@]}" claude -p --model "$MODEL" ${EFFORT:+--effort "$EFFORT"} --permission-mode auto \
       --output-format stream-json --verbose "$(cat KICKOFF.md)" > "$OUT" 2> "${OUT%.*}.err" &
     echo "$!" > "$RS/$PREFIX.$n.pid"   # the supervisor finds the attempt's process here
     echo "pid:$! log $OUT ($RUNTIME)" ;;
   claude-code-allowlist)
     # No model judges this route's actions (its own model would, in auto mode): a fixed allow list,
     # everything else denied (deploy/review-allowlist.json; table v14).
-    nohup "${RUN[@]}" claude -p --model "$MODEL" ${EFFORT:+--effort "$EFFORT"} --permission-mode dontAsk \
+    nohup "${RUN[@]}" "${FINISH[@]}" claude -p --model "$MODEL" ${EFFORT:+--effort "$EFFORT"} --permission-mode dontAsk \
       --settings "$ALLOWLIST" \
       --output-format stream-json --verbose "$(cat KICKOFF.md)" > "$OUT" 2> "${OUT%.*}.err" &
     echo "$!" > "$RS/$PREFIX.$n.pid"

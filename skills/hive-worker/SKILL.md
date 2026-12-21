@@ -60,10 +60,14 @@ Workers run non-interactively: **your session ends the moment you stop to wait.*
    - `75` still waiting: run it again.
    - `0` passed: you're done; end your session.
    - `10` failed or `needs_information`: it prints the review. Address every finding now, with what you already know: fix, re-run the checks the review names, commit, post a new result (step 5), then run `review-wait.py` again. A finding that needs a decision outside the order is a `task.blocked` question, not a guess.
-   - `11` this attempt has already had 2 reviews that didn't pass: commit a checkpoint report (what remains and how you'd address it), emit `task.reported` with `kind: checkpoint`, and end your session. The supervisor restarts the task with the review, possibly on a stronger model.
+   - `11` this attempt has already had 2 reviews that didn't pass: commit a checkpoint report (what remains and how you'd address it), emit `task.reported` with `kind: checkpoint`, and end your session. The supervisor restarts the task with the review, possibly on a stronger model. That restart isn't a failed attempt ("A fresh context", below).
    - `12` no verdict after 100 minutes, or `2` (the task changed: cancelled, reassigned): end your session. If the review fails later, you are restarted with it attached.
 7. **Notes:** the chief of staff or the operator may send you a note on your task (`task.noted`). It reaches you in your session, marked as a note on the task, before your next step (or at the start of your next attempt). It isn't a new order: take it into account like an answer to a question (where it changes what the order asks, it holds), and say in your next report what you did about it.
 8. **After a restart for a failed review** or `needs_information`, the review is attached: address it, post a new result, and wait for its review as in step 6.
+
+## A fresh context
+
+When your context is used up, or long enough that a fresh session would do the rest better (many review rounds, a long debugging trail), hand off instead of pushing on: commit and pin a checkpoint report that a fresh agent can continue from (what's done, what's next and how it's checked, open questions), emit `task.reported` with `kind: checkpoint` as your **last** event, and end your session. The supervisor restarts you with that report as the handoff; it isn't a failed attempt. At most 2 such hand-offs between two results (4 in all), after which an end without a result counts as a failed attempt again. Don't hand off instead of posting a result you can post, and don't hand off on a usage limit: just end, the supervisor waits for the reset.
 
 ## Routing checkpoints
 
