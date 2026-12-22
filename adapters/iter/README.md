@@ -14,6 +14,8 @@ For hives whose agents run continuously ([Iter](https://github.com/patham9/iter)
   - `result`;
   - `review`: with `extra` set to `passed`, `failed` or `needs_information`.
 
+- **`tools/hive_atoms.py`** (optional; `install-agent.py iter --atoms TREE --atoms-home H`): `hive_atoms(what, args)` reads the record as MeTTa atoms (One Hive R3, [hive-atoms](https://github.com/1-hive/hive-atoms)) from a read-only copy of the tree, with no key: `board`, `list` (the named queries), `ask` (a named query and its arguments), `query` (a MeTTa expression). `.hive/atoms.json` names the tree and `H`, which holds hive-atoms' and hive-record's packages (`H/src`, pure Python: the agent's own `python3` runs them) and a CeTTa binary (`H/bin/cetta`) that runs in the agent's container. Each answer starts with the record position the copy is at. It answers within 4 s or says to narrow the query. The rule gains one line saying to use it to see where the hive's work stands. The proto-hive's deploy keeps the tree and the copies (`deploy/atoms-copy`). Conformance checks `atoms_slot`, `atoms_copy`, `atoms_read_only` and `atoms_board`.
+
 Iter gives a channel or tool call 5 seconds. So the channel and the tool only queue files, and a small daemon does the rest: it reads the record, commits and pushes reports to the workspace, mints pins, and emits signed events with `hive` and `hive-pin`, citing what each one responds to (`cause`, record amendment A5: an acceptance cites the assignment, a result the review it answers, a review the result it judges). The daemon runs in one of two ways:
 
 - **Spawned:** the channel starts it on first use, inside the agent, from the agent's own `.hive/config.json`.

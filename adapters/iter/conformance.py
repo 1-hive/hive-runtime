@@ -26,6 +26,11 @@ Checks (FAIL breaks hive work; WARN works but with a limit worth knowing; exit 1
   probe           Iter's channel probe (__has_attrs__, request binding) answers for the hive channel
   hive_task       the tool queues an action within Iter's limit for tools
   send            the agent's own send tool reaches the hive channel, unbound and bound to a chat request
+With the Atomspace view installed (.hive/atoms.json, install-agent.py iter --atoms):
+  atoms_slot      hive_atoms is among the tools Iter loads
+  atoms_copy      tools/hive_atoms.py is this adapter's
+  atoms_read_only the tree is there and this user can't write to it
+  atoms_board     hive_atoms answers board from the tree within Iter's limit for tools
 
 Tested by tests/iter_conformance_test.py.
 """
@@ -82,11 +87,12 @@ class Agent:
         self.c = constants(self.src)
         self.tmp = Path(tempfile.mkdtemp(prefix="iter-conformance-"))
         shutil.copy2(folder / "iter.py", self.tmp / "iter.py")
-        for rel in ("channels/hive.py", "tools/hive_task.py", "tools/send.py"):
+        for rel in ("channels/hive.py", "tools/hive_task.py", "tools/send.py", "tools/hive_atoms.py",
+                    ".hive/atoms.json"):
             if (folder / rel).is_file():
                 (self.tmp / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(folder / rel, self.tmp / rel)
-        (self.tmp / ".hive").mkdir()
+        (self.tmp / ".hive").mkdir(exist_ok=True)
         (self.tmp / ".hive" / "config.json").write_text(json.dumps({"daemon": "sidecar"}))
         self.run = self.tmp / ".runtime" / "hive"
 
@@ -271,9 +277,50 @@ def check(folder: Path, python: str, prompt: Path | None, env: dict | None = Non
                 else:
                     add(WARN, "send", "while a chat request is bound to the turn, send(channel=hive) is refused ("
                         + str(res.get("result") or res.get("error"))[:160] + "); hive_task progress still works")
+        if (folder / ".hive" / "atoms.json").is_file():
+            atoms_checks(folder, a, tools, max_tools, add)
     finally:
         a.close()
     return r
+
+
+def atoms_checks(folder: Path, a: "Agent", tools: list[str], max_tools: int, add) -> None:
+    if "hive_atoms" not in tools:
+        add(FAIL, "atoms_slot", ".hive/atoms.json is there but tools/hive_atoms.py isn't (install-agent.py iter --atoms)")
+        return
+    i = tools.index("hive_atoms")
+    if i >= max_tools:
+        add(FAIL, "atoms_slot", f"hive_atoms is tool {i + 1} of {len(tools)}; Iter loads only the first {max_tools}")
+    else:
+        add(PASS, "atoms_slot", "hive_atoms is loaded")
+    rel = "tools/hive_atoms.py"
+    if sha(folder / rel) != sha(HERE / rel):
+        add(WARN, "atoms_copy", "tools/hive_atoms.py differs from this adapter's; reinstall with install-agent.py")
+    else:
+        add(PASS, "atoms_copy", "tools/hive_atoms.py is this adapter's")
+    try:
+        conf = json.loads((folder / ".hive" / "atoms.json").read_text())
+        tree = Path(conf["tree"])
+    except (ValueError, KeyError, TypeError) as e:
+        add(FAIL, "atoms_read_only", f".hive/atoms.json: {e}")
+        return
+    if not (tree / "manifest.json").is_file():
+        add(FAIL, "atoms_read_only", f"no tree at {tree} (no manifest.json)")
+        return
+    writable = [str(p) for p in (tree, tree / "manifest.json", tree / "state") if p.exists() and os.access(p, os.W_OK)]
+    if writable:
+        add(FAIL, "atoms_read_only", "this user can write to " + ", ".join(writable))
+    else:
+        add(PASS, "atoms_read_only", f"{tree} is readable and not writable here")
+    res, took = a.invoke(rel, "run", "board", "")
+    limit = a.timeout(rel, "run")
+    out = str(res.get("result", ""))
+    lines = out.split("\n")
+    if not res.get("ok") or not out.startswith("atoms at position") or len(lines) < 2 or lines[1].startswith("FAILED"):
+        add(FAIL, "atoms_board", f"board didn't come back: {(out or res.get('error') or '')[:300]}")
+    else:
+        add(WARN if took > limit / 2 else PASS, "atoms_board",
+            f"board in {took:.1f}s (Iter allows {limit:g}s); " + out.split("\n", 1)[0])
 
 
 def main() -> None:

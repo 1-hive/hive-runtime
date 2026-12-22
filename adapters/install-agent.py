@@ -2,7 +2,7 @@
 """Put a long-lived agent on the hive, or take it off (--undo): the files the agent itself sees.
 Its sidecar (adapters/iter/sidecar.py, with the key) is set up and started separately.
 
-    install-agent.py iter --folder ITER [--prompt prompt.txt] [--undo]
+    install-agent.py iter --folder ITER [--prompt prompt.txt] [--atoms TREE --atoms-home H [--map HOST=AGENT]] [--undo]
     install-agent.py openclaw --workspace W --config openclaw.json --queue Q --adapter-dir D
                      [--home H] [--map HOST=AGENT] [--hook-token-file F [--agent main]] [--undo]
 
@@ -10,6 +10,10 @@ iter: copies the hive channel and tool into the Iter folder (channels/hive.py, t
 writes .hive/config.json = {"daemon": "sidecar"}, and adds the hive rule (adapters/hive-rule.txt) to the
 prompt file (default prompt.txt in the folder). --cos-handle names the chief of staff's chat handle in that
 rule (the bridge answers only a real mention of its bot), e.g. @hive_cos_bot.
+--atoms TREE --atoms-home H: also the read-only Atomspace view (One Hive R3, hive-atoms): tools/hive_atoms.py,
+.hive/atoms.json naming the tree (a read-only copy of hive-atoms' tree) and H (hive-atoms' and hive-record's
+Python packages in H/src, a CeTTa binary at H/bin/cetta), and one line of the rule. Without --atoms a rerun
+takes them out again. --map HOST=AGENT as for openclaw, when the agent sees those paths elsewhere.
 
 openclaw: copies hive-task (with the channel module it loads) into D, the skill into W/skills/hive/
 (naming hive-task's path), adds "hive" to agents.defaults.skills in the config, writes
@@ -37,6 +41,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 BEGIN, END = "# --- hive (hive-runtime install-agent.py) ---", "# --- end hive ---"
 RULE_TEXT = (HERE / "hive-rule.txt").read_text().strip()   # {cos}: the chief of staff's chat handle (--cos-handle)
+ATOMS_RULE = ("To see where the hive's work stands (the board, a task's history, review rounds), read the record's atoms "
+              "with your hive_atoms tool: it holds no key and changes nothing. It can be a minute behind the record.")
 
 
 def owner_of(p: Path):
@@ -103,15 +109,26 @@ def iter_agent(a):
     prompt = Path(a.prompt) if a.prompt else f / "prompt.txt"
     files = {f / "channels" / "hive.py": HERE / "iter" / "channels" / "hive.py",
              f / "tools" / "hive_task.py": HERE / "iter" / "tools" / "hive_task.py"}
+    atoms = [f / "tools" / "hive_atoms.py", f / ".hive" / "atoms.json"]
     if a.undo:
-        for dst in [*files, f / ".hive" / "config.json"]:
+        for dst in [*files, f / ".hive" / "config.json", *atoms]:
             remove(dst)
         set_block(prompt, None)
         return
     for dst, src in files.items():
         put(src.read_text(), dst, like)
     put(json.dumps({"daemon": "sidecar"}) + "\n", f / ".hive" / "config.json", like)
-    set_block(prompt, RULE_TEXT.replace("{cos}", a.cos_handle))
+    rule = RULE_TEXT.replace("{cos}", a.cos_handle)
+    if getattr(a, "atoms", None):
+        maps = [tuple(m.split("=", 1)) for m in getattr(a, "map", None) or []]
+        put((HERE / "iter" / "tools" / "hive_atoms.py").read_text(), atoms[0], like)
+        put(json.dumps({"tree": agent_path(Path(a.atoms), maps), "home": agent_path(Path(a.atoms_home), maps)}) + "\n",
+            atoms[1], like)
+        rule += "\n" + ATOMS_RULE
+    else:
+        for dst in atoms:
+            remove(dst)
+    set_block(prompt, rule)
 
 
 def openclaw_agent(a):
@@ -210,6 +227,9 @@ def main():
     i.add_argument("--prompt")
     i.add_argument("--undo", action="store_true")
     i.add_argument("--cos-handle", default="@cos", help="the chief of staff's chat handle, e.g. @hive_cos_bot")
+    i.add_argument("--atoms", help="a read-only copy of hive-atoms' tree (host path)")
+    i.add_argument("--atoms-home", help="hive-atoms' packages (src/) and CeTTa (bin/cetta) (host path)")
+    i.add_argument("--map", action="append")
     o = sub.add_parser("openclaw")
     for x in ("--workspace", "--config", "--queue", "--adapter-dir"):
         o.add_argument(x, required=True)
@@ -220,6 +240,8 @@ def main():
     o.add_argument("--agent", default="main")
     o.add_argument("--undo", action="store_true")
     a = ap.parse_args()
+    if a.kind == "iter" and bool(a.atoms) != bool(a.atoms_home):
+        ap.error("--atoms and --atoms-home go together")
     if os.geteuid() != 0:
         sys.exit("run as root (it sets owners)")
     (iter_agent if a.kind == "iter" else openclaw_agent)(a)
