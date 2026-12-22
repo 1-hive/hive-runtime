@@ -27,7 +27,24 @@ def main():
     assert (it / "channels" / "hive.py").is_file() and (it / "tools" / "hive_task.py").is_file()
     assert json.loads((it / ".hive" / "config.json").read_text()) == {"daemon": "sidecar"}
     assert (it / "prompt.txt.pre-hive").read_text() == "You are a bot.\n"
+    # The Atomspace view (--atoms): the tool, its config with the agent's paths, one more rule line; a rerun
+    # without --atoms takes them out again.
+    at = argparse.Namespace(folder=str(it), prompt=None, undo=False, cos_handle="@hive_cos_bot",
+                            atoms=str(tmp / "rt" / "bot" / "hive-atoms"), atoms_home=str(tmp / "rt" / "tools" / "hive-atoms"),
+                            map=[f"{tmp / 'rt'}=/hive"])
+    ia.iter_agent(at)
+    ia.iter_agent(at)
+    assert (it / "tools" / "hive_atoms.py").read_text() == (HERE / "adapters" / "iter" / "tools" / "hive_atoms.py").read_text()
+    assert json.loads((it / ".hive" / "atoms.json").read_text()) == {"tree": "/hive/bot/hive-atoms",
+                                                                     "home": "/hive/tools/hive-atoms"}
+    p = (it / "prompt.txt").read_text()
+    assert p.count(ia.BEGIN) == 1 and p.count("hive_atoms tool") == 1 and "Never push to main" in p, p
+    ia.iter_agent(a)
+    assert not (it / "tools" / "hive_atoms.py").exists() and not (it / ".hive" / "atoms.json").exists()
+    assert "hive_atoms" not in (it / "prompt.txt").read_text()
+    ia.iter_agent(at)
     ia.iter_agent(argparse.Namespace(folder=str(it), prompt=None, undo=True, cos_handle="@hive_cos_bot"))
+    assert not (it / "tools" / "hive_atoms.py").exists() and not (it / ".hive" / "atoms.json").exists()
     assert (it / "prompt.txt").read_text() == "You are a bot.\n", (it / "prompt.txt").read_text()
     assert not (it / "channels" / "hive.py").exists() and not (it / ".hive" / "config.json").exists()
 

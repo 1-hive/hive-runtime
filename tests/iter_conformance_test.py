@@ -5,6 +5,7 @@ split timeouts, a send tool that knows request binding), one with too many tools
 """
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -129,6 +130,34 @@ def main():
 
         code, by = run(agent(root, "old", flag="--run-dynamic"))
         assert code == 1 and by["invoke"][0][0] == "FAIL", by
+
+        # The Atomspace view: a stand-in hive-atoms (its CLI prints a board) and a read-only tree.
+        f = agent(root, "atoms")
+        home, tree = root / "atoms-home", root / "atoms-tree"
+        (home / "src" / "hiveatoms").mkdir(parents=True)
+        (home / "src" / "hiveatoms" / "__init__.py").write_text("")
+        (home / "src" / "hiveatoms" / "cli.py").write_text(
+            "import sys\ndef main():\n    print('hive proto-hive  head 7', sys.argv[1:3])\n    return 0\n")
+        (tree / "state").mkdir(parents=True)
+        (tree / "manifest.json").write_text(json.dumps({"head": 7, "hive": "proto-hive", "text_level": "none"}))
+        shutil.copy2(ADAPTER / "tools" / "hive_atoms.py", f / "tools" / "hive_atoms.py")
+        (f / ".hive" / "atoms.json").write_text(json.dumps({"tree": str(tree), "home": str(home)}))
+        for p in (tree / "state", tree / "manifest.json", tree):
+            p.chmod(0o555 if p.is_dir() else 0o444)
+        try:
+            code, by = run(f)
+        finally:
+            for p in (tree, tree / "state", tree / "manifest.json"):
+                p.chmod(0o755 if p.is_dir() else 0o644)
+        if os.geteuid() != 0:                    # root can write anywhere
+            assert code == 0, by
+            for c in ("atoms_slot", "atoms_copy", "atoms_read_only", "atoms_board"):
+                assert by[c][0][0] == "PASS", (c, by[c])
+            assert "atoms at position 7 of proto-hive" in by["atoms_board"][0][1], by["atoms_board"]
+        code, by = run(f)                        # writable now
+        assert code == 1 and by["atoms_read_only"][0][0] == "FAIL", by["atoms_read_only"]
+        code, by = run(agent(root, "plain"))
+        assert "atoms_board" not in by, by       # nothing about atoms where they aren't installed
 
         f = agent(root, "stale")
         (f / "channels" / "hive.py").write_text((f / "channels" / "hive.py").read_text() + "\n# local edit\n")
