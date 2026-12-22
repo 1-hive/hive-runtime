@@ -98,8 +98,12 @@ case "${1:-}" in
   run)
     setup
     if [ "$RT" = none ]; then
-      cd "$D"; tmux kill-session -t cos 2>/dev/null || true
-      tmux new-session -d -s cos -x 200 -y 50 -c "$D" "$CLAUDE --continue || $CLAUDE"
+      # The session runs in $D/main, not $D: without a container, $D is usually cos's home folder, and Claude Code
+      # keeps "trust this folder" for a home folder only for that session, so every restart (a reboot) left the
+      # session stuck at the question. A subfolder's answer is kept (once, in CLAUDE_CONFIG_DIR); the role
+      # ($D/CLAUDE.md) still applies there, as it does to chat in $D/chat.
+      mkdir -p "$D/main"; cd "$D/main"; tmux kill-session -t cos 2>/dev/null || true
+      tmux new-session -d -s cos -x 200 -y 50 -c "$D/main" "$CLAUDE --continue || $CLAUDE"
       exec bash -c 'while tmux has-session -t cos 2>/dev/null; do sleep 15; done'
     fi
     "${P[@]}" rm -f "$NAME" >/dev/null 2>&1 || true
