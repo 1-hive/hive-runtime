@@ -114,6 +114,8 @@ REVIEW_WAIT_S = int(os.environ.get("HIVE_REVIEW_WAIT_SECONDS", 7200))
 FLOOR_URL = os.environ.get("HIVE_FLOOR_URL", "http://127.0.0.1:8476").rstrip("/")
 FLOOR_NOW: dict[str, dict] = {}    # actor -> the Floor's "now" for it, read once per tick
 QUEUED: dict[str, float] = {}      # task -> when its result was last seen waiting behind another review
+RETRY_AFTER_S = 900                 # an owner that can't run gets its first retry nudge after this long
+RETRIED: set[str] = set()           # tasks given a retry nudge since this supervisor started (a resume restarts it)
 CP_FILE = "route-checkpoint.json"
 # What a checkpoint may change: facts the worker learns from the work. verification,
 # consequence and leverage describe the task's stakes and stay as the chief of staff set them.
@@ -154,7 +156,8 @@ def long_lived(actor: str | None) -> bool:
 
 def supervise_long_lived(t: dict, now: float, dry: bool) -> None:
     """The ladder for an agent that is talked to, never restarted: a late acceptance or a silence past the
-    check-in gets MAX_NUDGES nudges, then an escalation to the chief of staff (`stuck`); a result whose
+    check-in gets MAX_NUDGES nudges, then an escalation to the chief of staff (`stuck`); an owner the Floor shows
+    can't run gets one escalation and a retry nudge per check-in window instead; a result whose
     long-lived reviewer gives no verdict within REVIEW_WAIT_S is escalated too (`other`)."""
     task, ext = t["id"], t.get("ext") or {}
     lease = ext.get("lease") or {}
@@ -194,11 +197,23 @@ def supervise_long_lived(t: dict, now: float, dry: bool) -> None:
         # times while ProtoMegaBot2's account was at its spend limit, each a cos turn on the shared account. One
         # escalation that says why; then quiet until the owner is active again (the Floor alerts the operators).
         hist = json.loads(hive("task", task))["events"]
-        if last_escalation(hist) >= since:   # escalated, or an escalation resolved, since the owner's last activity
-            return
-        emit("task.escalated", task, {"to": "chief_of_staff", "code": "stuck",
-                                      "reason": f"{what} for {int((now - since) / 60)} min; {t.get('owner')} "
-                                                f"can't run: {down}"[:500]}, dry=dry)
+        if last_escalation(hist) < since:   # not yet escalated (or resolved) since the owner's last activity
+            emit("task.escalated", task, {"to": "chief_of_staff", "code": "stuck",
+                                          "reason": f"{what} for {int((now - since) / 60)} min; {t.get('owner')} "
+                                                    f"can't run: {down}"[:500]}, dry=dry)
+        # A retry nudge, at most once per check-in window. An Iter bot whose model call hit a limit waits for a new
+        # message, and the Floor shows it can't run until a turn works: on 12-23 ProtoMegaBot2 and ProtomegaTron sat
+        # 2 h after the hive's pause ended, until cos posted on their threads. If the account has room again, the
+        # nudge's turn works; if not, the call fails at once. Nudges cost no chief-of-staff turns, unlike the
+        # escalations above. The first tick after this supervisor starts (hive-pause resume starts it) doesn't wait
+        # out the window.
+        down_since = (FLOOR_NOW.get(t.get("owner") or "") or {}).get("since")
+        last_nudge = max((ts(e["recorded_at"]) for e in hist if e["type"] == "task.nudged"), default=0)
+        if (down_since is None or now - down_since >= RETRY_AFTER_S) and (task not in RETRIED or now - last_nudge > limit):
+            RETRIED.add(task)
+            emit("task.nudged", task, {"reason": (f"{what} for {int((now - since) / 60)} min while the Floor showed you "
+                                                  f"can't run ({down}); if your model has room again, go on: "
+                                                  f"report or ask")[:REASON_MAX]}, dry=dry)
         return
     nudges = ext.get("nudges_since_activity", 0)
     if nudges < MAX_NUDGES:
