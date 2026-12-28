@@ -147,6 +147,38 @@ def usage_loop(cmd: list[str], doing: dict, every: int, log) -> None:
         time.sleep(every)
 
 
+def run_review(cmd: list[str], timeout: float, grace: float = 60, **kw) -> subprocess.CompletedProcess:
+    """subprocess.run(cmd, capture_output=True, text=True, timeout=timeout), but the command runs in a session of its
+    own, and a timeout ends all of it: TERM to the whole group, then KILL after `grace` seconds. subprocess.run killed
+    only the command (sudo for reviewer.claude), and the model session it started went on beside the next review
+    (2026-12-25: two reviews of one result at once). TERM first, because sudo relays it to the command it started as
+    another user, which this user can't signal; that command cleans up behind itself (deploy/reviewer-claude).
+    Raises subprocess.TimeoutExpired with what the command printed before it was stopped."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, **kw)
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        pass
+    out = err = None
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 10)):
+        try:
+            os.killpg(p.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            out, err = p.communicate(timeout=wait)
+            break
+        except subprocess.TimeoutExpired:   # something outside the group holds the pipes: stop waiting for it
+            pass
+    for f in (p.stdout, p.stderr):
+        try:
+            f.close()
+        except OSError:
+            pass
+    raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+
+
 def thin_review(out: str) -> bool:
     """True when the text before the output's last VERDICT line is too short to hold findings and checks."""
     m = list(VERDICT.finditer(out))
@@ -367,7 +399,7 @@ def main():
                        "CLAUDE_FAILOVER_COST_FILE": str(cf), "HIVE_REVIEW_COST_FILE": str(cf)}
                 t0 = time.time()
                 try:
-                    r = subprocess.run(cmd, cwd=h.ws["clone"], capture_output=True, text=True, timeout=timeout, env=env)
+                    r = run_review(cmd, timeout, cwd=h.ws["clone"], env=env)
                     out = (r.stdout or "") + (("\n" + r.stderr) if r.returncode else "")
                 except subprocess.TimeoutExpired as e:
                     mod.log(f"review of {t['id']} timed out after {timeout}s")
