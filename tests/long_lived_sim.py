@@ -117,19 +117,33 @@ sup.supervise(t, NOW, False)
 check("reassigned after the escalation, silent again past the window: escalated (a new silence)",
       emitted and emitted[-1][0] == "task.escalated", emitted)
 emitted.clear(); sup.FLOOR_NOW.clear()
-# an owner the Floor shows can't run: no nudges, one escalation that says why, then quiet (11-09: M0 escalated
-# seven times, every 30 min, while ProtoMegaBot2's model account was at its spend limit)
+# an owner the Floor shows can't run: one escalation that says why, then no more (11-09: M0 escalated seven times,
+# every 30 min, while ProtoMegaBot2's model account was at its spend limit); but a retry nudge per check-in window,
+# since an Iter bot whose call hit a limit waits for a message and the Floor shows it can't run until a turn works
+# (12-23: two bots sat 2 h after the hive's pause ended)
 lim = "its model account hit a usage limit: This request would exceed your account's monthly spend limit."
 c = {"id": "t4", "status": "in_progress", "owner": "worker.protomegabot2", "assigned_at": iso(NOW - 9000),
      "last_activity": {"at": iso(NOW - 5000)}, "ext": {"lease": lease, "nudges_since_activity": 0}, "title": "m0"}
 sup.FLOOR_NOW["worker.protomegabot2"] = {"state": "cantrun", "headline": "Can't run", "detail": lim}
 EVENTS["t4"] = []; emitted.clear(); sup.supervise(c, NOW, False)
-check("can't run: escalated at once, no nudge, saying why", len(emitted) == 1 and emitted[0][0] == "task.escalated"
-      and "can't run: its model account hit a usage limit" in emitted[0][2]["reason"], emitted)
+check("can't run: escalated at once, saying why, and a retry nudge", [e[0] for e in emitted] == ["task.escalated", "task.nudged"]
+      and "can't run: its model account hit a usage limit" in emitted[0][2]["reason"]
+      and "if your model has room again" in emitted[1][2]["reason"], emitted)
 EVENTS["t4"] = [{"type": "task.escalated", "recorded_at": iso(NOW - 1800)}, {"type": "task.escalation_resolved", "recorded_at": iso(NOW - 1700)}]
 emitted.clear()
 for k in range(8): sup.supervise(c, NOW + k * 1800, False)
-check("still can't run, escalation resolved: no more escalations or nudges for 4 h", not emitted, emitted)
+check("still can't run, escalation resolved: no more escalations for 4 h, a retry nudge each 30-min tick (window 15 min)",
+      [e[0] for e in emitted] == ["task.nudged"] * 8, emitted)
+emitted.clear(); EVENTS["t4"].append({"type": "task.nudged", "recorded_at": iso(NOW + 4 * 3600 - 300)})
+sup.supervise(c, NOW + 4 * 3600, False)
+check("a retry nudge 5 min ago (window 15 min): none now", not emitted, emitted)
+d = {**c, "id": "t5"}; EVENTS["t5"] = []
+sup.FLOOR_NOW["worker.protomegabot2"] = {"state": "cantrun", "headline": "Can't run", "detail": lim, "since": NOW - 300}
+emitted.clear(); sup.supervise(d, NOW, False)
+check("can't run for only 5 min: escalated, no retry yet", [e[0] for e in emitted] == ["task.escalated"], emitted)
+emitted.clear(); EVENTS["t5"] = [{"type": "task.escalated", "recorded_at": iso(NOW)}]; sup.supervise(d, NOW + 900, False)
+check("can't run for 20 min: the retry nudge, no second escalation", [e[0] for e in emitted] == ["task.nudged"], emitted)
+sup.FLOOR_NOW["worker.protomegabot2"] = {"state": "cantrun", "headline": "Can't run", "detail": lim}
 del sup.FLOOR_NOW["worker.protomegabot2"]; c["ext"]["nudges_since_activity"] = 0
 sup.supervise(c, NOW, False)
 check("can run again, still silent: the usual ladder (a nudge)", emitted and emitted[-1][0] == "task.nudged", emitted)
