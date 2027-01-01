@@ -18,6 +18,9 @@
 # one line, "<until, Unix seconds> <token file name> <token file name> ...", puts those token files first, in that
 # order, and the others after them, until then (a deployment's account switch writes it, and rewrites it while it
 # holds; when it stops, the files' own order is back by itself). Limited marks still come on top of it.
+# "<until> only <token file name> ...": while it holds, the token files it leaves out aren't used at all (Andy,
+# 2027-01-01: no extra paid usage; the switch leaves out the accounts that are full, and one of them may be on
+# extra usage, which takes every call). When none of the names has a token file, it is read as without "only".
 # With CLAUDE_FAILOVER_COST_FILE set, it writes the answering call's cost there, {"tokens": ..., "usd_micros": ...}
 # (claude-result.py --cost-file; the reviewer runner puts it on the record as the review's ext.cost).
 # `claude-failover.sh --pick` prints the token file to use now (for an interactive session started elsewhere).
@@ -33,11 +36,14 @@ now=$(date +%s)
 # The preferred order, while it holds: its token files first (by name, in its order), then the rest.
 PREF=${CLAUDE_FAILOVER_ORDER:-$STATE/claude-order}
 if [ -s "$PREF" ] && read -r until names < "$PREF" && [ "${until:-0}" -gt "$now" ] 2>/dev/null; then
+  only=0; [ "${names%% *}" = only ] && { only=1; names=${names#only}; }
   sorted=()
   for n in $names; do for f in "${TOKENS[@]}"; do
     [ "$(basename "$f")" = "$n" ] && [[ " ${sorted[*]} " != *" $f "* ]] && sorted+=("$f")
   done; done
-  for f in "${TOKENS[@]}"; do [[ " ${sorted[*]} " == *" $f "* ]] || sorted+=("$f"); done
+  if [ "$only" = 0 ] || [ ${#sorted[@]} -eq 0 ]; then
+    for f in "${TOKENS[@]}"; do [[ " ${sorted[*]} " == *" $f "* ]] || sorted+=("$f"); done
+  fi
   TOKENS=("${sorted[@]}")
 fi
 

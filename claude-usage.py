@@ -63,6 +63,12 @@ account's error.
 The token goes to the probe only in its environment, which runs as an unprivileged user (nobody) when this runs as
 root; it is never written or printed. The output holds no secret (mode 644). A failed probe keeps the account's
 last good reading, marked with when it was taken. Run as root (the token files are root's) from a timer.
+
+No extra paid usage (Andy, 2027-01-01): a probe turned away by a limit ("You've hit your weekly limit", "... spend
+limit", HTTP 429/402) makes the account full, as one at its `at` is, though the probe read no windows; so does a kept
+reading with a rejected window that hasn't reset. Until then (up to 2026-12-31) such an account was neither full nor
+refused: the hive stayed on it and never paused. An account whose last reading was on extra usage past a rejected
+window isn't probed again until that window resets ("held_until"): a probe that goes through there is paid for.
 """
 import argparse
 import json
@@ -78,6 +84,11 @@ from pathlib import Path
 
 REFUSED = re.compile(r"\b401\b|revoked|expired|not logged in|authenticat|invalid (api key|token|bearer)|oauth token",
                      re.I)
+# A probe turned away by a limit (Andy, 2027-01-01: no extra paid usage beyond the subscriptions' limits): the account
+# is full like one at its `at`, even though the probe read no windows ("You've hit your weekly limit", "You've hit your
+# individual spend limit", HTTP 429/402, out of credits).
+LIMITED = re.compile(r"hit your .{0,40}limit|spend limit|usage limit|limit reached|rate.?limit|out of (extra usage|credits)"
+                     r"|credit balance|\b429\b|\b402\b", re.I)
 WINDOW_NAMES = {"five_hour": "5-hour", "seven_day": "weekly", "seven_day_opus": "weekly Opus",
                 "seven_day_sonnet": "weekly Sonnet"}
 PROBE = ["-p", "--model", "claude-haiku-4-5", "--system-prompt", "Reply OK.", "--tools", "", "--strict-mcp-config",
@@ -152,6 +163,26 @@ def refused(rec: dict) -> bool:
     return bool(rec.get("error")) and bool(REFUSED.search(rec["error"]))
 
 
+def limited(rec: dict, now: float | None = None) -> bool:
+    """Past a limit without a fresh reading to say so: the probe was turned away by a limit, or a window of the last
+    reading was rejected and hasn't reset yet (the probe held back, see held())."""
+    if rec.get("error") and LIMITED.search(rec["error"]) and not refused(rec):
+        return True
+    now = time.time() if now is None else now
+    return any(w.get("status") == "rejected" and (w.get("resets_at") or 0) > now
+               for w in (rec.get("windows") or {}).values())
+
+
+def held(old: dict, now: float) -> float | None:
+    """When an account whose last reading was on extra usage, past a rejected window, can be probed again: that
+    window's reset (None: probe it now). A probe that goes through there is paid for, so it waits for the reset."""
+    if not old.get("using_overage") or old.get("unmeasured") or refused(old):
+        return None
+    t = max([w.get("resets_at") or 0 for w in (old.get("windows") or {}).values() if w.get("status") == "rejected"],
+            default=0)
+    return t if t > now else None
+
+
 def peak(rec: dict) -> tuple[float, str, float | None]:
     """The account's fullest window: (percent used, its name, its reset)."""
     best = (0.0, "usage", None)
@@ -206,8 +237,8 @@ def unmeasured(rec: dict) -> bool:
 
 
 def full(rec: dict, sw: dict) -> bool:
-    """Can't take the hive (or keep it): not set up, refused, or at its `at` (or on extra usage)."""
-    return unmeasured(rec) or refused(rec) or (fresh(rec) and hot(rec, limits(sw, rec)[0]))
+    """Can't take the hive (or keep it): not set up, refused, past a limit, or at its `at` (or on extra usage)."""
+    return unmeasured(rec) or refused(rec) or limited(rec) or (fresh(rec) and hot(rec, limits(sw, rec)[0]))
 
 
 def room(rec: dict, sw: dict) -> bool:
@@ -238,6 +269,8 @@ def decide(on: str, recs: dict, sw: dict, take_back: bool = True) -> tuple[str, 
         why = f"{name(on)} isn't set up ({r['unmeasured']})"
     elif refused(r):
         why = f"{name(on)}'s login is refused"
+    elif not fresh(r) and limited(r):
+        why = f"{name(on)} is past a limit" + (f" ({r['error'][:80]})" if r.get("error") else "")
     else:
         pct, win, _ = peak(r)
         why = (f"{name(on)} is on extra usage" if r.get("using_overage") and pct < limits(sw, r)[0]
@@ -295,6 +328,7 @@ def plan(conf: dict, recs: dict, before: dict, now: float) -> dict:
                          f"all {len(set_up)} Claude accounts are at their limits" if len(set_up) > 2 else
                          "the Claude account is at its limit") + ": " + "; ".join(
                 (f"{a.get('name') or k}'s login is refused" if refused(a) else
+                 f"{a.get('name') or k} is past a limit" if not fresh(a) and limited(a) else
                  f"{a.get('name') or k} at {peak(a)[0]:.0f}% of its {peak(a)[1]} limit"
                  + (" (extra usage)" if a.get("using_overage") else ""))
                 for k, a in ((k, recs.get(k) or {}) for k in set_up))
@@ -406,7 +440,10 @@ def main() -> None:
                 rec["error"] = f"can't read its token file: {e.strerror or e}"
             if not token and not rec.get("error"):
                 rec["unmeasured"] = "no token stored yet"
-        if token:
+        wait = held(before.get(acc["id"]) or {}, rec["checked_at"]) if token else None
+        if wait:
+            rec["held_until"] = wait   # not probed: the last reading stands until its rejected window resets
+        elif token:
             rec.update(probe(a.claude, token))
         del token
         if rec.get("windows"):
@@ -418,6 +455,8 @@ def main() -> None:
                     rec.setdefault(k, old[k])
         accounts.append(rec)
         print(f"{rec['id']}: " + (f"not measured: {rec['unmeasured']}" if rec.get("unmeasured") else
+              f"not probed until {time.strftime('%d %b %H:%M', time.gmtime(wait))} UTC (on extra usage past a limit)"
+              if wait else
               f"error: {rec['error']}" if rec.get("error") else
               ", ".join(f"{k} {w['utilization']:.0%}" for k, w in rec.get("windows", {}).items())
               + (" (extra usage)" if rec.get("using_overage") else "")), flush=True)
