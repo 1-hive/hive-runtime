@@ -126,6 +126,16 @@ with tempfile.TemporaryDirectory() as d:
     assert pick() == f"{d}/t1", "an expired order is ignored"
     (st / "claude-order").write_text(f"{int(time.time()) + 600} gone t2\n")
     assert pick() == f"{d}/t2", "names without a token file are skipped"
+    # "only": the token files it leaves out aren't used, even when its own are limited
+    (st / "claude-order").write_text(f"{int(time.time()) + 600} only t2\n")
+    assert pick() == f"{d}/t2", pick()
+    (st / "claude-limited.t2").write_text(f"{int(time.time()) + 600}\n")
+    assert pick() == f"{d}/t2", "only t2: t2 limited is still the one, never t1 or t3"
+    (st / "claude-limited.t2").unlink()
+    (st / "claude-order").write_text(f"{int(time.time()) + 600} only gone\n")
+    assert pick() == f"{d}/t1", "only names without a token file: read as without only"
+    (st / "claude-order").write_text(f"{int(time.time()) - 1} only t2\n")
+    assert pick() == f"{d}/t1", "an expired only order is ignored"
 
 cos = (ROOT / "cos.sh").read_text()
 assert "[[model: %s]]" in cos and "claude-result.py" in cos

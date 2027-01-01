@@ -396,6 +396,73 @@ def soonest_reset():
           "min_stay_seconds, a move off a full account doesn't; no reading keeps its place last")
 
 
+def limit_errors():
+    """Andy, 2027-01-01: no extra paid usage. A probe turned away by a limit makes the account full (12-31: the hive
+    stayed on the personal account, unpaused, while its probe said "You've hit your weekly limit"); an account on
+    extra usage past a rejected window isn't probed until it resets."""
+    mod = load()
+    import time as _t
+    weekly = "You've hit your weekly limit · resets 7pm (UTC)"
+    spend = ("You've hit your individual spend limit · ask your admin to raise it at "
+             "https://claude.ai/admin-settings/usage · your 5-hour limit resets 11am (UTC)")
+    assert mod.limited({"error": weekly}) and mod.limited({"error": spend})
+    assert not mod.limited({"error": "OAuth access token has been revoked. 401"}), "refused, not limited"
+    assert not mod.limited({"error": "the probe took over 120 s"})
+    sw = {"order": ["hive", "andy", "personal"], "at": 90, "back_under": 85}
+    d = lambda on, h, a, q: mod.decide(on, {"hive": h, "andy": a, "personal": q}, sw)
+    # on the hive, turned away by its spend limit (no windows read): moves to the next with room
+    on, why = d("hive", {"id": "hive", "name": "Hive's Claude", "checked_at": 100.0, "error": spend},
+                rec("andy", 0.05), rec("personal", 0.05))
+    assert on == "andy" and why.startswith("Hive's Claude is past a limit (You've hit your individual spend"), why
+    # the 12-31 case: every account full, the one it runs on turned away with its last reading kept (stale, low)
+    conf = {"switch": {**sw, "pause": ["/bin/true"]}}
+    personal = rec("personal", 0.2, fresh=False, error=weekly)
+    s = mod.plan(conf, {"hive": rec("hive", 0.0, week=1.0, over=True), "andy": rec("andy", 0.96),
+                        "personal": personal}, {"on": "personal"}, 500.0)
+    assert s["paused"] and "Personal's Claude is past a limit" in s["pause_reason"], s
+    assert s["on"] == "personal" and set(s["full"]) == {"hive", "andy"}, s
+    # a kept reading with a rejected window that hasn't reset is full too; once it has reset, it isn't
+    later = _t.time() + 3600
+    stale = rec("hive", 1.0, over=True, fresh=False, reset=later)
+    assert mod.limited(stale) and mod.full(stale, sw)
+    assert not mod.limited(rec("hive", 1.0, over=True, fresh=False, reset=_t.time() - 60))
+    # held: on extra usage past a rejected window, until its reset; not on extra usage, or reset: probe
+    assert mod.held(stale, _t.time()) == later
+    assert mod.held(rec("hive", 1.0, over=False, reset=later), _t.time()) is None, "turned away for free: probe"
+    assert mod.held(rec("hive", 1.0, over=True, reset=_t.time() - 60), _t.time()) is None
+
+    # the whole run: the held account isn't probed, its reading stands, it is full
+    tmp = Path(tempfile.mkdtemp(prefix="claude-usage-"))
+    os.chmod(tmp, 0o755)
+    fake = tmp / "claude"
+    fake.write_text(f"""#!{sys.executable}
+import json, os
+t = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+open({str(tmp / "calls")!r}, "a").write(t[-1] + "\\n")
+print(json.dumps({{"type": "system"}})); print({json.dumps(json.dumps(FINE))}); print({json.dumps(json.dumps(OK))})
+""")
+    fake.chmod(0o755)
+    (tmp / "calls").write_text("")
+    os.chmod(tmp / "calls", 0o666)
+    for n in ("1", "2"):
+        (tmp / f"t{n}").write_text(SECRET + n)
+    conf = tmp / "accounts.json"
+    conf.write_text(json.dumps({"accounts": [{"id": "hive", "token_file": str(tmp / "t1")},
+                                             {"id": "andy", "token_file": str(tmp / "t2")}],
+                                "switch": {"order": ["hive", "andy"], "at": 90, "back_under": 85}}))
+    out = tmp / "out.json"
+    out.write_text(json.dumps({"v": 1, "accounts": [{**stale, "id": "hive"}], "switch": {"on": "hive"}}))
+    subprocess.run([sys.executable, str(HERE / "claude-usage.py"), "--config", str(conf), "--out", str(out),
+                    "--claude", str(fake)], capture_output=True, text=True, check=True)
+    body = json.loads(out.read_text())
+    acc = {a["id"]: a for a in body["accounts"]}
+    assert (tmp / "calls").read_text().split() == ["2"], "the held hive account was probed"
+    assert acc["hive"]["held_until"] == later and acc["hive"]["using_overage"] is True, acc["hive"]
+    assert body["switch"]["on"] == "andy", body["switch"]
+    print("PASSED: a probe turned away by a limit is full (moves, pauses); a held account on extra usage isn't "
+          "probed until its window resets")
+
+
 if __name__ == "__main__":
     main()
     switching()
@@ -403,3 +470,4 @@ if __name__ == "__main__":
     three_accounts()
     accounts_set_up_and_limits()
     soonest_reset()
+    limit_errors()
